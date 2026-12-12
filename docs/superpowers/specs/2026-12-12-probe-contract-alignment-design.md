@@ -86,7 +86,28 @@ perfbuf ≥ 4.18、fentry ≥ 5.5 + BTF），不再作为整仓门限。
 | Go 参考构造器 | `interop/bpf-schema-go` 的 `HistogramBatchEvent` |
 | 黄金向量 | `histogram_batches` 段（两侧各自算出同一个 `value`）+ `histogram_batch_ok` / `histogram_batch_inline_buckets_rejected` 用例 |
 
-## 8. 验证
+## 8. 跨语言边界口径的两处钉子（manage-agent#19 验收第 1 条）
+
+把 Go 实现真正落到 manage-agent 侧时，逐条比对 Rust 校验器，发现两处**语义分叉**
+——不是实现 bug，而是两侧对同一份数据的解读不同，若不钉住，同一份事件会在一边通过、
+另一边被拒：
+
+| 边界 | Rust 口径 | Go 侧原实现 | 处置 |
+| --- | --- | --- | --- |
+| `observed_at` 下界 | `parse_rfc3339_utc` 换算成纪元秒后拒绝负值 ⇒ 早于 1970 的时刻不合法 | 只查格式，接受 1969 年的时刻 | Go 侧补 `daysFromCivil`（Howard Hinnant，与 `evidence.rs` 同实现）做纪元秒下界判断 |
+| 直方图 `count` 范围 | `as_u64()` ⇒ 无符号 64 位 | `ParseInt` ⇒ 有符号 64 位，超过 `i64::MAX` 的合法累计计数被误拒 | Go 侧改 `ParseUint`，比较与摘要一律用 `uint64` |
+
+两处都补了黄金向量用例钉死语义：
+
+- `observed_at_before_epoch_rejected`（事件）→ `bad_observed_at`；
+- `hist_count_u64_max`（直方图）→ 合法（`count` = u64 上界）。
+
+机器可读契约同步写清：`observed_at` 不得早于纪元、`count` 按无符号 64 位解析
+（`x-histogram` 的 `count` 加 `maximum`）。**错误码集合不变**（仍是事件 13 + 直方图 6），
+边界只是把原本「靠运气对齐」的两处变成显式契约。
+
+## 9. 验证
+
 
 - 容器内（Linux）：`cargo test --workspace --no-default-features` 全绿；
   两档 clippy `-D warnings` 全绿。
