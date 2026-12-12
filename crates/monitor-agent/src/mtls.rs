@@ -13,6 +13,11 @@
 //!
 //! 帧协议：一行一个 JSON 对象（UTF-8，\n 结尾，单帧上限 1 MiB）。
 //!
+//! 幂等口径（对齐控制面 Outbox 的 task/attempt 语义）：
+//! - 任务帧带 `id`（任务号）、`attempt`（尝试次数）与 `fencing`（单调令牌）；
+//! - Agent 侧去重键 = (id, attempt)：同 attempt 的补发只回放回执，不重复执行；
+//! - `fencing` 倒退的投递视为过期投递，直接拒绝执行。
+//!
 //! ```text
 //! 控制端 → Agent: {"op":"task","id":7,"task":{"kind":"collect_overview"}}
 //! Agent → 控制端: {"op":"result","id":7,"ok":true,"payload":{...}}
@@ -240,7 +245,10 @@ pub struct MtlsAgentServer {
     /// 首次连接的陌生指纹是否自动信任（TOFU）。生产部署应由控制面预置指纹。
     trust_on_first_use: bool,
     agent: AgentCore,
-    completed: HashMap<u64, TaskResult>,
+    /// 已完成任务回执：键 = (task_id, attempt)（对齐控制面 Outbox 的 task/attempt 幂等语义）。
+    completed: HashMap<(u64, u64), TaskResult>,
+    /// 已见过的最大 fencing 令牌：倒退的投递视为过期投递，直接拒绝。
+    last_fencing: u64,
     duplicates: usize,
     buf: Vec<u8>,
 }
@@ -276,6 +284,7 @@ impl MtlsAgentServer {
             trust_on_first_use,
             agent,
             completed: HashMap::new(),
+            last_fencing: 0,
             duplicates: 0,
             buf: Vec::new(),
         })
@@ -373,6 +382,19 @@ impl MtlsAgentServer {
                 }
                 "task" => {
                     let id = frame.get("id").and_then(|v| v.as_u64()).ok_or("任务帧缺 id")?;
+                    // 幂等键 = (task_id, attempt)：同 attempt 的补发不重复执行，
+                    // 新 attempt 视为新的尝试（允许重跑）。
+                    let attempt = frame.get("attempt").and_then(|v| v.as_u64()).unwrap_or(1);
+                    let fencing = frame.get("fencing").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if fencing != 0 && fencing < self.last_fencing {
+                        // 过期投递（fencing 倒退）：拒绝执行，避免旧写者覆盖新状态
+                        write_frame(&mut stream, &json!({"op": "error", "id": id, "error": "stale_fencing"}))?;
+                        break;
+                    }
+                    if fencing != 0 {
+                        self.last_fencing = fencing;
+                    }
+                    let key = (id, attempt);
                     let task_json = frame.get("task").ok_or("任务帧缺 task")?;
                     let task = Task::from_json(task_json)?;
                     // 每个任务前复查吊销（CRL 变更即时生效）
@@ -390,8 +412,8 @@ impl MtlsAgentServer {
                         )?;
                         break;
                     }
-                    // 去重：同一 id 不重复执行（断线补发的任务 id 不变）
-                    if let Some(done) = self.completed.get(&id) {
+                    // 去重：同一 (task_id, attempt) 不重复执行（断线补发的 id/attempt 不变）
+                    if let Some(done) = self.completed.get(&key) {
                         self.duplicates += 1;
                         session.duplicates += 1;
                         write_frame(
@@ -408,7 +430,7 @@ impl MtlsAgentServer {
                             ok: false,
                             payload: json!({"error": "not_executed"}),
                         });
-                    self.completed.insert(id, result.clone());
+                    self.completed.insert(key, result.clone());
                     session.tasks += 1;
                     write_frame(
                         &mut stream,
@@ -437,6 +459,10 @@ pub struct MtlsClient {
     conn: Option<StreamOwned<ClientConnection, TcpStream>>,
     buf: Vec<u8>,
     next_id: u64,
+    /// 任务号 → 当前尝试次数（同号重试沿用同一次 attempt ⇒ Agent 侧去重）。
+    attempts: HashMap<u64, u64>,
+    /// fencing 令牌（单调递增）。
+    fencing: u64,
     /// 已确认回执。
     pub receipts: HashMap<u64, TaskResult>,
     /// 被 Agent 去重抑制的重复任务数（补发场景）。
@@ -472,6 +498,8 @@ impl MtlsClient {
             conn: None,
             buf: Vec::new(),
             next_id: 0,
+            attempts: HashMap::new(),
+            fencing: 0,
             receipts: HashMap::new(),
             duplicates: 0,
             peer_fingerprint: None,
@@ -497,6 +525,12 @@ impl MtlsClient {
     pub fn next_task_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// 下一个 fencing 令牌（单调递增；用于识别过期投递）。
+    fn next_fencing(&mut self) -> u64 {
+        self.fencing += 1;
+        self.fencing
     }
 
     /// 建立 mTLS 连接（含指纹校验与吊销检查）。
@@ -548,8 +582,30 @@ impl MtlsClient {
     }
 
     /// 下发任务并等待回执。
+    ///
+    /// 幂等语义：同一 `id` 始终使用同一 `attempt`（重试/补发不会重复执行）；
+    /// 需要让 Agent 重新执行时显式调用 [`MtlsClient::send_task_attempt`] 递增 attempt。
     pub fn send_task(&mut self, id: u64, task: &Task) -> Result<TaskResult, String> {
-        let req = json!({"op": "task", "id": id, "task": task.to_json()});
+        let attempt = self.attempts.get(&id).copied().unwrap_or(1);
+        self.send_task_attempt(id, attempt, task)
+    }
+
+    /// 指定尝试次数下发（新 attempt = 允许 Agent 重新执行）。
+    pub fn send_task_attempt(&mut self, id: u64, attempt: u64, task: &Task) -> Result<TaskResult, String> {
+        let fencing = self.next_fencing();
+        self.send_task_with_fencing(id, attempt, fencing, task)
+    }
+
+    /// 指定 fencing 令牌下发（控制面租约/测试场景）。
+    pub fn send_task_with_fencing(
+        &mut self,
+        id: u64,
+        attempt: u64,
+        fencing: u64,
+        task: &Task,
+    ) -> Result<TaskResult, String> {
+        self.attempts.insert(id, attempt);
+        let req = json!({"op": "task", "id": id, "attempt": attempt, "fencing": fencing, "task": task.to_json()});
         let Self { conn, buf, .. } = self;
         let conn = conn.as_mut().ok_or_else(|| "尚未连接 Agent".to_string())?;
         write_frame(&mut *conn, &req)?;

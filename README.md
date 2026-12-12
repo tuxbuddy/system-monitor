@@ -81,8 +81,8 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
 - 探针工具默认作用于本机；用 `host` 可指向已安装 probe-helper 的远端主机，本机/远端都需要 root helper 服务
 - 远端调度要求目标机存在可写的用户 cgroup 委派根
 - 诊断会话持久化在 `~/.local/share/system-monitor/diag/`，MCP 重启后可继续
-- 诊断证据按 **Evidence Contract** 结构化（`evidence_id` / `resource_id` / `kind` /
-  `observed_at` / `value` / `unit` / `window` / `quality` / `reason` / `artifact_ref`）：
+- 诊断证据按 **Evidence Contract** 结构化（能力矩阵、探针结果与诊断读数三面统一）：
+  （`evidence_id` / `resource_id` / `kind` / `observed_at` / `value` / `unit` / `window` / `quality` / `reason` / `artifact_ref`）：
   `quality` 取 `valid` / `stale` / `unsupported` / `error`，非 `valid` 必须给 `reason`
   （采集失败、能力不支持、采样过期不会伪装成正常读数）；`resource_id` 绑定被观测资源，
   `diag_evidence_list` 按资源聚合，多主机场景不串味。详见

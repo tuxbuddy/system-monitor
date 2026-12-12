@@ -2,6 +2,9 @@
 
 > 版本：2026-12-12 ｜ 对应 issue：#38 feat(agent): monitor-agent 的真实 mTLS 传输（承接已关闭的 #29 PoC）
 > 状态：已实现（`crates/monitor-agent/src/mtls.rs` + CLI + 集成测试 + 双容器演示）
+>
+> 幂等口径（task/attempt/fencing）与四套契约的对应关系见
+> `2026-12-12-contract-alignment-design.md`。
 
 ## 背景与边界
 

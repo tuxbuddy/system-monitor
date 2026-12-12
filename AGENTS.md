@@ -57,7 +57,7 @@ crates/monitor-agent     受管 Agent（独立；单机主程序不得依赖它�
 3. **默认只读**：MCP 默认 `readonly`；策略裁决在服务端，工具注解只是提示。破坏性动作（KILL、进程树、删除分组）必须按 L3 处理并支持一次性 `approval_token`。
 4. **SSH 目标先校验**：远端主机必须经 `SshTarget::parse`，不得把用户输入拼进 shell；远端命令一律只读或经统一动作层。
 5. **不提权**：GUI/TUI 本身不提权；tracefs 探针只经 root helper 的 unix socket（`scripts/install-probe-helper.sh`）。
-6. **不伪造能力**：PSI、BTF、uprobe、memory cgroup 等不可用时必须显式标记 `unsupported`/原因，不能返回 0 或“看起来正常”的数据。远端采集失败要带 `stale` 与 `last_error`。
+6. **不伪造能力**：PSI、BTF、uprobe、memory cgroup 等不可用时必须显式标记 `unsupported`/原因，不能返回 0 或“看起来正常”的数据。远端采集失败要带 `stale` 与 `last_error`。能力矩阵与探针结果同样按证据契约（`monitor_core::evidence`）产出 `quality` + `reason`。
 7. **测试隔离**：会写 `$HOME` 的测试用 `SM_HOME` 指向临时目录，并在触碰进程级环境变量时加全局锁；不要依赖真实用户目录内容。
 
 ## 实机约束（影响设计与测试）

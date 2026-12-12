@@ -126,7 +126,7 @@ system-monitor mcp --mcp-policy=trusted    # 全放行（仅限受控环境）
   其余必须带 `reason`（说明为什么不是正常值）。**不支持 ≠ 正常**，不要把 `unsupported` 当成 0。
 - `resource_id` 绑定被观测资源：省略时由 `host` 推导（`local` → `res_local`），
   多主机排查时务必带上 `host`，否则证据无法归因。
-- `kind` 用点号命名空间（`cpu.throttling` / `psi.cpu.some` / `memory.pressure`）。
+- `kind` 用点号命名空间（`cpu.throttling` / `psi.cpu.some` / `memory.pressure` / `capability.psi` / `probe.hits`）。
 - 方案通过 `diag_submit_plan` 的 `evidence_ids` 绑定证据（省略则默认引用全部），
   诊断结论因此能追溯到具体 `evidence_id`。
 

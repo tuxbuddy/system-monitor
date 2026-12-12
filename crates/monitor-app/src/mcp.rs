@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use monitor_core::evidence::{self, EvidenceRecord, Quality};
 use monitor_core::mcppolicy::{self, PolicyMode, RiskLevel};
 use crate::service::{CgAction, Command, CommandDispatcher};
 use monitor_linux::pi::PiStats;
@@ -495,6 +496,7 @@ impl Server {
                         let caps = monitor_linux::caps::detect_local();
                         let mut v = caps.to_json();
                         v["host"] = json!("local");
+                        v["evidence"] = evidence_json(&caps.evidence("res_local", "system-monitor"));
                         Ok(v)
                     }
                     Some(h) => {
@@ -502,8 +504,11 @@ impl Server {
                         let script = monitor_linux::caps::capabilities_script();
                         let out = remote::ssh_exec(&target, &script, &remote::ExecLimits::default(), None)
                             .map_err(|e| format!("远端能力采集失败：{e}"))?;
-                        let mut v = monitor_linux::caps::parse_report(&out.stdout).to_json();
+                        let caps = monitor_linux::caps::parse_report(&out.stdout);
+                        let mut v = caps.to_json();
                         v["host"] = json!(h);
+                        v["evidence"] =
+                            evidence_json(&caps.evidence(&resource_id_for(Some(h)), "system-monitor"));
                         Ok(v)
                     }
                 }
@@ -1018,6 +1023,8 @@ impl Server {
                     },
                     "errors": snap.errors,
                     "sweep_ms": snap.sweep_ms,
+                    // 证据契约：探针能力边界与命中计数同样用契约字段表达
+                    "evidence": evidence_json(&probe_evidence(&host, &snap)),
                 }))
             }
             "probe_search" => {
@@ -1083,9 +1090,19 @@ impl Server {
                 let host = self.probe_host_arg(args)?;
                 let mut send = |cmd: &str| crate::probe_source::exchange(host.as_ref(), cmd);
                 let stats = monitor_linux::probeclient::poll_via(&mut send)?;
+                let mut hits = EvidenceRecord::new(
+                    "ev_001",
+                    &resource_id_for(host.as_ref().map(|h| h.as_str())),
+                    "system-monitor",
+                    "probe.hits",
+                );
+                hits.value = Some(json!(stats.total));
+                hits.unit = Some("count".to_string());
+                hits.window = Some("instant".to_string());
                 Ok(json!({
                     "host": host.as_ref().map(|h| h.as_str()).unwrap_or("local"),
                     "total": stats.total,
+                    "evidence": evidence_json(&[hits]),
                     "calls": stats.calls.iter().map(|c| json!({
                         "comm": c.comm, "pid": c.pid, "entry": c.entry, "ret": c.ret, "stack": c.stack,
                     })).collect::<Vec<_>>(),
@@ -1104,6 +1121,50 @@ impl Server {
             other => Err(format!("未知工具：{other}")),
         }
     }
+}
+
+/// 证据契约里的资源标识：由 host 推导（控制面下发规范 resource_id 时可显式覆盖）。
+fn resource_id_for(host: Option<&str>) -> String {
+    match host {
+        Some(h) if !h.is_empty() && h != "local" => monitor_core::evidence::resource_id_for_host(h),
+        _ => "res_local".to_string(),
+    }
+}
+
+/// 契约证据 → JSON 数组（字段与 Evidence Contract 一致）。
+fn evidence_json(records: &[EvidenceRecord]) -> Value {
+    Value::Array(records.iter().map(|e| e.to_json()).collect())
+}
+
+/// 探针快照 → 契约证据：helper 可用性 + 三类探针计数。
+fn probe_evidence(host: &Option<remote::SshTarget>, snap: &monitor_linux::probe::Snapshot) -> Vec<EvidenceRecord> {
+    let resource_id = resource_id_for(host.as_ref().map(|t| t.as_str()));
+    let mut out = Vec::new();
+    let mut helper = EvidenceRecord::new("ev_001", &resource_id, "system-monitor", "capability.probe_helper");
+    if snap.helper_ready {
+        helper.value = Some(json!("ready"));
+        helper.unit = Some("text".to_string());
+        helper.quality = Quality::Valid;
+    } else {
+        helper.quality = Quality::Unsupported;
+        helper.reason = Some("root probe-helper 未就绪（需 scripts/install-probe-helper.sh）".to_string());
+    }
+    out.push(helper);
+    for (i, (kind, count)) in [
+        ("probe.functions", snap.functions.len()),
+        ("probe.syscalls", snap.syscalls.len()),
+        ("probe.uprobe_targets", snap.uprobes.len()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut rec = EvidenceRecord::new(&evidence::evidence_id(i as u64 + 2), &resource_id, "system-monitor", kind);
+        rec.value = Some(json!(count));
+        rec.unit = Some("count".to_string());
+        rec.window = Some("instant".to_string());
+        out.push(rec);
+    }
+    out
 }
 
 /// 方案命令 JSON → Command（dispatcher 执行）。
@@ -1596,9 +1657,12 @@ fn prompt_messages(name: &str, args: &Value) -> Option<Value> {
                 "在 {host} 上做一次高 CPU 诊断，严格按步骤：\n\
                  1. system_overview 与 system_load 记录总 CPU、每核、负载；psi_status 看 CPU 压力。\n\
                  2. process_list {{\"sort\":\"cpu\",\"limit\":10}} 找出持续占用最高的进程，确认 PID、命令名、用户；必要时 process_details 看线程与 FD。\n\
-                 3. diag_start 开会话，用 diag_add_evidence 把读数写成证据（事实与推断分开，标注置信度）。\n\
-                 4. 优先可回滚方案：scheduler_set_limit 限流分组或 process_nice；用 diag_submit_plan 提交，写清回滚步骤与验证指标。\n\
-                 5. diag_approve → diag_execute → 复采后 diag_verify 归档。\n\
+                 3. host_capabilities 先确认采集边界：它返回契约形态的 evidence，不可用能力是 quality=unsupported + reason，不能当成 0 或「正常」。\n\
+                 4. diag_start 开会话，用 diag_add_evidence 写结构化证据：kind（cpu.utilization / psi.cpu.some 等）、value、unit、window，\n\
+                 quality 取 valid/stale/unsupported/error，非 valid 必须给 reason；事实与推断分开（hypothesis + confidence）。\n\
+                 5. 优先可回滚方案：scheduler_set_limit 限流分组或 process_nice；用 diag_submit_plan 提交并带 evidence_ids\n\
+                 （结论必须能追溯到具体证据），写清回滚步骤与验证指标。\n\
+                 6. diag_approve → diag_execute → 复采后 diag_verify 归档。\n\
                  不要直接 KILL 或结束进程树；L3 必须由人在本机用 system-monitor mcp-approve 签发 approval_token。"
             ),
         ),
@@ -1608,8 +1672,10 @@ fn prompt_messages(name: &str, args: &Value) -> Option<Value> {
                 "在 {host} 上排查内存压力：\n\
                  1. system_overview 看内存/Swap 与 OOM 计数；psi_status 看 memory some/full。\n\
                  2. process_list {{\"sort\":\"mem\",\"limit\":15}} 与 sort=rss 找大户；对重点进程用 process_details 看 RSS、线程与 FD。\n\
-                 3. filesystems 排除磁盘写满造成的假象；host_capabilities 确认 mem cgroup 是否可用，不可用时不要提案内存限额。\n\
-                 4. 把证据写入 diag_start 会话；处置优先 process_nice 或调度分组限流，提交方案时写明回滚与验证指标。\n\
+                 3. filesystems 排除磁盘写满造成的假象；host_capabilities 确认 mem cgroup 是否可用（其 evidence 里不可用项是\n\
+                 quality=unsupported + reason），不可用时不要提案内存限额。\n\
+                 4. 把证据写入 diag_start 会话：kind（memory.pressure / process.rss 等）、value、unit、window，quality 非 valid 时写 reason；\n\
+                 处置优先 process_nice 或调度分组限流，提交方案时带 evidence_ids 并写明回滚与验证指标。\n\
                  不要直接杀进程；需要时才走 L3 并由人签发审批凭证。"
             ),
         ),
@@ -1617,11 +1683,12 @@ fn prompt_messages(name: &str, args: &Value) -> Option<Value> {
             "主机只读体检",
             format!(
                 "对 {host} 做一次只读体检，不做任何写操作：\n\
-                 1. host_capabilities 确认采集能力边界。\n\
+                 1. host_capabilities 确认采集能力边界（返回契约 evidence：不可用项是 quality=unsupported + reason）。\n\
                  2. system_overview → system_load → psi_status 看资源与压力。\n\
                  3. filesystems → network_connections {{\"state\":\"LISTEN\"}} 看磁盘与监听端口。\n\
-                 4. scheduler_status 看 cgroup 委派与可写性；本机再看 probe_status。\n\
-                 汇总异常项、可能原因与下一步建议；需要处置时再走诊断会话。"
+                 4. scheduler_status 看 cgroup 委派与可写性；本机再看 probe_status（同样带契约 evidence）。\n\
+                 汇总时按证据契约给结论：正常项 valid，采不到/不支持的写 unsupported + 原因，不要报 0 或「看起来正常」。\n\
+                 需要处置时再走诊断会话（diag_start → diag_add_evidence → diag_submit_plan 带 evidence_ids）。"
             ),
         ),
         _ => return None,
@@ -1647,7 +1714,8 @@ fn handle(server: &mut Server, msg: &Value) -> Option<Value> {
 所有工具接受 host=local|user@host，省略时用 host_use 的默认主机；跨主机操作请显式传 host。\
 要改系统状态：diag_start → diag_add_evidence → diag_submit_plan（写 rollback 与 verify_metric）→ diag_approve → diag_execute → diag_verify。\
 readonly 模式拒绝 L2+；confirm 下 L3 需 approval_token；写操作全部审计。\
-probe_* 仅本机且需 root probe-helper。返回同时包含 text 与 structuredContent，错误为结构化 JSON。",
+probe_* 仅本机且需 root probe-helper。返回同时包含 text 与 structuredContent，错误为结构化 JSON。\n\
+证据契约：host_capabilities / probe_status / probe_poll / diag_evidence_list 返回 evidence-contract/v1 形态的证据（evidence_id、resource_id、kind、observed_at、value、unit、window、quality、reason）；unsupported/stale 必须带 reason，不得报成 0。",
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tools()})),
@@ -2194,5 +2262,85 @@ mod evidence_contract_tests {
         assert_eq!(r["result"]["isError"], false);
         let v = payload(&r);
         assert_eq!(v["evidence_ids"][0], "ev_001");
+    }
+}
+
+#[cfg(test)]
+mod evidence_surface_tests {
+    use super::*;
+
+    fn call(server: &mut Server, line: &str) -> Value {
+        let msg: Value = serde_json::from_str(line).unwrap();
+        handle(server, &msg).unwrap()
+    }
+
+    fn payload(r: &Value) -> Value {
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn host_capabilities_returns_contract_evidence() {
+        let mut s = Server::new();
+        let r = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"host_capabilities","arguments":{}}}"#,
+        );
+        assert_eq!(r["result"]["isError"], false);
+        let v = payload(&r);
+        let ev = v["evidence"].as_array().expect("host_capabilities 应返回契约证据");
+        assert!(!ev.is_empty(), "能力矩阵应产出证据");
+        for e in ev {
+            assert!(e["evidence_id"].as_str().unwrap().starts_with("ev_"), "{e}");
+            assert_eq!(e["resource_id"], "res_local");
+            assert!(e["kind"].as_str().unwrap().starts_with("capability."), "{e}");
+            assert!(e["observed_at"].as_str().unwrap().ends_with('Z'), "{e}");
+            let q = e["quality"].as_str().unwrap();
+            assert!(["valid", "unsupported"].contains(&q), "{e}");
+            if q == "unsupported" {
+                let reason = e["reason"].as_str().unwrap_or("");
+                assert!(!reason.trim().is_empty(), "不支持的能力必须带原因：{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn evidence_list_covers_capability_surface() {
+        // 能力证据与诊断证据共享同一契约：都能被 diag_evidence_list 汇总
+        let mut s = Server::new();
+        let r = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"host_capabilities","arguments":{}}}"#,
+        );
+        let caps = payload(&r);
+        let sid = payload(&call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"diag_start","arguments":{}}}"#,
+        ))["session"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let req = json!({
+            "jsonrpc": "2.0", "id": 43, "method": "tools/call",
+            "params": {"name": "diag_add_evidence", "arguments": {
+                "session": sid, "fact": "能力探测完成", "kind": "capability.psi",
+                "value": "avg10 可读", "unit": "text", "resource_id": "res_local"
+            }}
+        });
+        assert_eq!(call(&mut s, &req.to_string())["result"]["isError"], false);
+        let listed = payload(&call(
+            &mut s,
+            &json!({
+                "jsonrpc": "2.0", "id": 44, "method": "tools/call",
+                "params": {"name": "diag_evidence_list", "arguments": {"session": sid}}
+            })
+            .to_string(),
+        ));
+        assert_eq!(listed["schema"], "evidence-contract/v1");
+        let by = listed["by_resource"].as_array().unwrap();
+        assert_eq!(by.len(), 1, "同一资源只应聚合出一组：{}", serde_json::to_string(&by).unwrap());
+        assert_eq!(by[0]["resource_id"], "res_local");
+        assert_eq!(by[0]["total"], 1);
+        assert!(caps["evidence"].as_array().is_some());
     }
 }

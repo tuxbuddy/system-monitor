@@ -160,3 +160,45 @@ fn offline_queue_replays_without_duplicate_execution() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "重复投递不应再次执行");
     assert_eq!(transport.duplicates(), 1, "应记录一次去重");
 }
+
+#[test]
+fn attempt_controls_reexecution_and_same_attempt_dedupes() {
+    let dir = tmp_dir("attempt");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, p) = start_agent(&dir, false, calls.clone());
+    let control_files = TlsFiles::load(&p.control_cert, &p.control_key, &p.ca_cert).expect("读取控制端材料");
+    let mut client = MtlsClient::new(&addr, "agent", &control_files, None).expect("构造控制端");
+    client.connect().expect("连接");
+    // 首次投递
+    let r = client.send_task_with_fencing(1, 1, 5, &Task::CollectOverview).expect("下发");
+    assert!(r.ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 同 attempt 补发（断线重连场景）：只回放回执，不重复执行
+    let r2 = client.send_task_with_fencing(1, 1, 6, &Task::CollectOverview).expect("补发");
+    assert!(r2.ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "同 attempt 补发不应重复执行");
+    assert_eq!(client.duplicates, 1);
+    // 新 attempt：允许重新执行
+    let r3 = client.send_task_with_fencing(1, 2, 7, &Task::CollectOverview).expect("新 attempt");
+    assert!(r3.ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "新 attempt 应重新执行");
+}
+
+#[test]
+fn stale_fencing_delivery_is_rejected() {
+    let dir = tmp_dir("fencing");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, p) = start_agent(&dir, false, calls.clone());
+    let control_files = TlsFiles::load(&p.control_cert, &p.control_key, &p.ca_cert).expect("读取控制端材料");
+    let mut client = MtlsClient::new(&addr, "agent", &control_files, None).expect("构造控制端");
+    client.connect().expect("连接");
+    let r = client.send_task_with_fencing(1, 1, 10, &Task::CollectOverview).expect("下发");
+    assert!(r.ok);
+    // fencing 倒退 = 过期投递：Agent 直接拒绝，不执行
+    let err = client
+        .send_task_with_fencing(2, 1, 3, &Task::CollectOverview)
+        .expect_err("过期投递应被拒绝");
+    assert!(err.contains("stale_fencing"), "{err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "过期投递不应执行");
+}
+
