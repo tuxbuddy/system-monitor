@@ -166,7 +166,7 @@ func ValidateHistogramMap(obj map[string]any) error {
 		return newError("histogram_empty_buckets", "直方图 buckets 不能为空")
 	}
 	var lastLE float64
-	var lastCount int64
+	var lastCount uint64
 	for i, b := range buckets {
 		bucket, isMap := b.(map[string]any)
 		if !isMap {
@@ -184,8 +184,10 @@ func ValidateHistogramMap(obj map[string]any) error {
 		if !ok {
 			return newError("histogram_bad_bucket", "桶缺少非负整数 count")
 		}
-		count, err := strconv.ParseInt(countNum.String(), 10, 64)
-		if err != nil || count < 0 {
+		// Rust 侧走 as_u64()（无符号 64 位），这里必须同样按 uint64 解析：
+		// 按 int64 解析会把超过 i64::MAX 的累计计数误判成非法桶。
+		count, err := strconv.ParseUint(countNum.String(), 10, 64)
+		if err != nil {
 			return newError("histogram_bad_bucket", "桶缺少非负整数 count")
 		}
 		if i > 0 {
@@ -357,6 +359,37 @@ func validRFC3339UTC(s string) bool {
 	if hour > 23 || minute > 59 || second > 60 {
 		return false
 	}
-	_ = year
+	// Rust 侧 parse_rfc3339_utc 会把时间戳换算成纪元秒并拒绝负值
+	// （早于 1970 的时刻在证据契约里没有纪元秒表示），这里必须同口径拒绝。
+	if daysFromCivil(year, month, day)*86400+
+		int64(hour)*3600+int64(minute)*60+int64(second) < 0 {
+		return false
+	}
 	return true
+}
+
+// daysFromCivil 计算公历日期距 1970-01-01 的天数（Howard Hinnant 算法）。
+//
+// 与 Rust 侧 evidence.rs 的 days_from_civil 同实现：它决定 observed_at 的
+// 纪元秒下界，两侧必须完全一致，否则同一份事件在一边通过、另一边被拒。
+func daysFromCivil(y, m, d int) int64 {
+	if m <= 2 {
+		y--
+	}
+	var era int64
+	if y >= 0 {
+		era = int64(y / 400)
+	} else {
+		era = int64((y - 399) / 400)
+	}
+	yoe := int64(y) - era*400
+	var mp int64
+	if m > 2 {
+		mp = int64(m - 3)
+	} else {
+		mp = int64(m + 9)
+	}
+	doy := (153*mp+2)/5 + int64(d) - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
 }

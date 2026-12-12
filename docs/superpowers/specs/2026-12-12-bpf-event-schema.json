@@ -14,7 +14,7 @@
     "observed_at": {
       "type": "string",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
-      "description": "RFC3339 UTC，秒精度。"
+      "description": "RFC3339 UTC，秒精度；且不得早于 1970-01-01T00:00:00Z（证据以纪元秒承载，早于纪元的时刻没有纪元秒表示，校验按 bad_observed_at 拒绝）。"
     },
     "value": { "type": "number", "description": "读数；单位由 kind 决定。" },
     "unit": { "enum": ["nanoseconds", "microseconds", "count"] },
@@ -43,7 +43,7 @@
     "missing_kind": "缺少 kind",
     "unknown_kind": "kind 不在命名表内",
     "missing_observed_at": "缺少 observed_at",
-    "bad_observed_at": "observed_at 不是 RFC3339 UTC",
+    "bad_observed_at": "observed_at 不是 RFC3339 UTC，或早于 1970 纪元",
     "missing_value": "缺少 value",
     "value_not_number": "value 不是数值",
     "missing_unit": "缺少 unit",
@@ -65,7 +65,12 @@
           "required": ["le", "count"],
           "properties": {
             "le": { "type": "number", "description": "桶上界（含）。" },
-            "count": { "type": "integer", "minimum": 0, "description": "累计计数。" }
+            "count": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 18446744073709551615,
+              "description": "累计计数；按无符号 64 位解析（Rust as_u64 / Go ParseUint），超出 u64 范围按 histogram_bad_bucket 拒绝。"
+            }
           }
         }
       }

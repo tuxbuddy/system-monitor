@@ -125,6 +125,19 @@
       }
     },
     {
+      "name": "observed_at_before_epoch_rejected",
+      "expect": "invalid",
+      "error_code": "bad_observed_at",
+      "note": "早于 1970 纪元的时间戳：Rust 侧证据以纪元秒承载，负纪元秒无意义；两侧必须一致拒绝",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.runqlat",
+        "observed_at": "1969-12-31T23:59:59Z",
+        "value": 1,
+        "unit": "nanoseconds"
+      }
+    },
+    {
       "name": "missing_value",
       "expect": "invalid",
       "error_code": "missing_value",
@@ -297,6 +310,12 @@
       "expect": "invalid",
       "error_code": "histogram_bad_bucket",
       "histogram": { "buckets": [ { "le": 10 } ] }
+    },
+    {
+      "name": "hist_count_u64_max",
+      "expect": "valid",
+      "note": "累计计数取 u64 上界：Rust 侧 as_u64 接受；Go 侧必须同样按无符号 64 位解析，不得按 int64 截断",
+      "histogram": { "buckets": [ { "le": 10, "count": 18446744073709551615 } ] }
     }
   ],
   "histogram_batches": [
