@@ -61,7 +61,17 @@ tracefs probe-helper）时的口径。**这是两侧的约定，不是单方面�
   `blockio.latency`（microseconds）、`net.tcp_retrans`（count）、
   `memory.oom`（count）。
 - 直方图桶定义共享：`buckets[]` 的 `le` 严格升序、`count` 为累计值且不回退。
-- `source` 区分产出方：`manage-agent/ebpf-sensor` 与 `system-monitor`。
+- **直方图批次承载方式（manage-agent#19 第 3 条的书面结论）**：延迟类批次以
+  「单值代表 + 产物引用」承载 —— `value` = 代表分位（**p99**，桶上界近似，保守不夸大），
+  完整直方图（`buckets`）走 `artifact_ref` 指向的文件；**不把 buckets 内联进 value**
+  （Evidence Contract 规定 `quality=valid` 必须带 `value`，内联会逼出「有直方图就没
+  value」的特例）。两侧的**批次构造器**必须同口径：Rust
+  `probeschema::histogram_to_event` 与 Go `HistogramBatchEvent` 算出同一个 `value`，
+  黄金向量 `histogram_batches` 段即该一致性样本。
+- `source` 区分产出方：`manage-agent/ebpf-sensor` 与 `system-monitor`；
+  它与 `resource_id` 一样是**可选身份字段**——不参与校验（错误码仍是 13 + 6 个），
+  产出侧构造器负责填（manage-agent 的 `bpfevent.NewEvent`），消费侧转证据时优先用
+  事件里的（Rust 的 `probeschema::event_to_evidence`）。
 - `resource_id` 同一口径：控制面下发规范 ID 时直接用；本机场景用派生口径
   `res_<sanitized_host>`（本机为 `res_local`）。
 - `artifact_ref` 指回共享产物（原始事件文件 / 直方图 / 火焰图），
