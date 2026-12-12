@@ -1,0 +1,102 @@
+# 探针所有权与共存（#43）
+
+同机部署 manage-agent（Go 侧 ebpf-sensor）与 system-monitor（Rust 侧 eBPF 实验 +
+tracefs probe-helper）时的口径。**这是两侧的约定，不是单方面实现**：本仓只落地
+「能力判定口径」「事件与证据格式」「本仓侧的行为」，租约服务与 BPF 程序加载由
+宿主侧承担（见文末边界）。
+
+## 1. 为什么需要这份规则
+
+两侧都可能挂 sched/sched_switch、block I/O、kprobe。若没有约定，会同时出现：
+
+- 重复 attach：同一 tracepoint 被两个进程挂载，事件重复且开销翻倍；
+- 能力判定不一致：一侧说「支持 CO-RE」，另一侧说「不支持」，AI 侧无法归因；
+- 事件格式不互通：同一类延迟在两侧是两种 kind 与两种单位，下游没法聚合；
+- 资源超卖：map / ringbuf / 采样日志各占一份，节点内存被吃满。
+
+## 2. 结论
+
+### 2.1 常驻探针所有权归宿主
+
+- **常驻**内核探针（长期 attach 的 tracepoint / CO-RE 程序）由 manage-agent 统一持有，
+  它是节点级组件，负责 map/ringbuf 预算与生命周期。
+- system-monitor **默认不常驻 attach**：它以「按需诊断 + 限时窗口」方式使用，
+  诊断结论引用宿主产出的事件（artifact_ref 指回共享产物目录）。
+- 需要 system-monitor 独占挂载时（例如节点上没有 manage-agent），由本仓的
+  tracefs probe-helper 承担，且挂载目标由用户显式指定（kprobe/uprobe/syscall）。
+
+### 2.2 互斥与租约
+
+- 同一符号/事件被两侧同时需要时，由**宿主侧的本地租约**保证互斥；
+  租约文件约定在 `/run/system-monitor-probe/probe.lease`。
+- 本仓读到租约被占用时，明确返回 `quality=unsupported` + `reason`
+  （说明被谁占用），**不静默降级、不假装采到了**。
+- ⚠️ 租约协议目前只有本文档口径，本仓**尚未实现**租约客户端（归属：manage-agent#6 / #9）。
+
+### 2.3 能力判定口径统一（特性位探测）
+
+不再用「内核 ≥ 5.8」整体放行/拒绝，而是逐特性位探测；两侧在相同内核上必须给出
+一致结论，不支持时都输出 `quality=unsupported` + `reason`。
+
+| 特性位 | 判定依据 | 首批实验是否必需 |
+| --- | --- | --- |
+| `bpf_syscall` | `bpf(2)` 可达（ENOSYS 判为不可用，EPERM/EINVAL 视为可达） | 必需 |
+| `tracepoint` | tracefs 已挂载且 `available_events` 含 `sched:sched_switch` | 必需 |
+| `kprobe` | tracefs 下 `kprobe_events` 存在 | 必需 |
+| `btf_core` | `/sys/kernel/btf/vmlinux` 存在 | 可选（CO-RE 前提） |
+| `ringbuf` | 内核 ≥ 5.8（ring buffer 上游引入版本） | 可选 |
+| `perfbuf` | 内核 ≥ 4.18 且 `perf_event_paranoid` 存在 | 可选 |
+| `fentry` | BTF 可用且内核 ≥ 5.5 | 可选 |
+
+- 本仓实现：`crates/monitor-linux/src/ebpf.rs` 的 `detect()`。
+- MCP `ebpf_doctor` 直接输出这些特性位，并按证据契约给出
+  `capability.ebpf.<特性>` 记录（可用=valid，不可用=unsupported+原因）。
+- 对端：manage-agent 的 ebpf-sensor 必须用**同一张表**判定（manage-agent#1）。
+
+### 2.4 事件与证据格式统一
+
+- 线格式：`bpf-event/v1`（机器可读契约
+  `docs/superpowers/specs/2026-12-12-bpf-event-schema.json`）。
+- kind 命名表（两侧同一份）：`sched.runqlat`（nanoseconds）、
+  `blockio.latency`（microseconds）、`net.tcp_retrans`（count）、
+  `memory.oom`（count）。
+- 直方图桶定义共享：`buckets[]` 的 `le` 严格升序、`count` 为累计值且不回退。
+- `source` 区分产出方：`manage-agent/ebpf-sensor` 与 `system-monitor`。
+- `resource_id` 同一口径：控制面下发规范 ID 时直接用；本机场景用派生口径
+  `res_<sanitized_host>`（本机为 `res_local`）。
+- `artifact_ref` 指回共享产物（原始事件文件 / 直方图 / 火焰图），
+  本仓不强制格式，建议 `artifact_<kind>_<seq>`。
+
+### 2.5 跨语言一致性如何保证
+
+- 黄金向量：`docs/superpowers/specs/2026-12-12-bpf-event-vectors.json`。
+- Rust 侧：`crates/monitor-core/tests/bpf_schema_vectors.rs`。
+- Go 侧参考实现：`interop/bpf-schema-go/`（stdlib 零依赖，CI job `interop-go`）。
+- 两侧对同一份向量必须给出一致的通过/拒绝结论与**相同的错误码**
+  （错误码定义在 Rust 的 `EventError::code()` 与 Go 的 `Error.Code`）。
+
+## 3. 资源预算
+
+| 项 | 环境变量 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| 每场景 map 条目上限 | `SM_EBPF_MAX_ENTRIES` | 16384 | 单场景 BPF map 上限 |
+| 单会话最长秒数 | `SM_EBPF_MAX_SECS` | 300 | 超时自动收尾并回收 attach |
+| 事件采样率 | `SM_EBPF_MAX_SAMPLE_RATE` | 1 | 每 N 次事件采 1 条 |
+
+- 同机共存时，宿主侧持有总预算；本仓只申请**自己的场景预算**，不越界占用宿主的
+  常驻 map/ringbuf。
+- 本仓不实现配额服务，只保证自身上限可配置且默认有界。
+
+## 4. 边界（本仓不做什么）
+
+- 不实现 BPF 程序加载（仍是 tracefs 实验路径 + `ebpf` feature 后续演进）。
+- 不实现租约服务、不做宿主调度、不做 CRI 元数据注入。
+- 不代替 manage-agent 产出常驻探针事件；本仓只消费/校验共享格式。
+
+## 5. 未验证项（诚实标注）
+
+- 租约互斥：**未实现、未验证**（宿主侧待办）。
+- Go 侧真实 ebpf-sensor 尚未落地（manage-agent#1）；当前只有本仓的 Go 参考实现与
+  黄金向量作为一致性基线。
+- 多内核矩阵（4.18 / 4.19 / 5.4 / 5.8+）上的**双侧一致性**尚未实测：
+  本仓的 Rust 侧探测已在容器内 Linux 环境跑通，跨内核一致性依赖 manage-agent#1。
