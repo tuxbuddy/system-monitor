@@ -64,7 +64,29 @@ perfbuf ≥ 4.18、fentry ≥ 5.5 + BTF），不再作为整仓门限。
 - 不实现租约服务、宿主调度、CRI 元数据注入。
 - 不替 manage-agent 产出常驻探针事件；只定义并校验共享格式。
 
-## 7. 验证
+## 7. 直方图批次承载方式（manage-agent#19 第 3 条结论）
+
+两侧共享的 schema 顶层 `value` 是单数值，而直方图另有一份 `x-histogram` 规则，
+因此必须写清「一批直方图事件怎么落到线上格式」。结论：**单值代表 + 产物引用**。
+
+- `value` = 该批次的代表分位（**p99**，取累计计数首次达到 `ceil(total*0.99)` 的桶上界，
+  保守不夸大）；
+- `artifact_ref` = 完整直方图（`buckets`）所在文件，该文件必须符合 `x-histogram` 规则；
+- **不把 `buckets` 内联进 `value`**：Evidence Contract 规定 `quality=valid` 必须带
+  `value`，内联会逼出「有直方图就没 value」的特例，两套规则会分叉；
+- 消费方要标量取 `value`（Prometheus / 告警），要分布按 `artifact_ref` 取产物
+  （火焰图 / 诊断附件），两头都不失真。
+
+落地：
+
+| 层 | 落点 |
+| --- | --- |
+| 机器可读契约 | `2026-12-12-bpf-event-schema.json` 的 `x-histogram-batch` |
+| Rust 构造器 | `probeschema::histogram_to_event` / `histogram_to_event_now`（证据转换也走同一条路径） |
+| Go 参考构造器 | `interop/bpf-schema-go` 的 `HistogramBatchEvent` |
+| 黄金向量 | `histogram_batches` 段（两侧各自算出同一个 `value`）+ `histogram_batch_ok` / `histogram_batch_inline_buckets_rejected` 用例 |
+
+## 8. 验证
 
 - 容器内（Linux）：`cargo test --workspace --no-default-features` 全绿；
   两档 clippy `-D warnings` 全绿。

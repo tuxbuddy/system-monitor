@@ -26,6 +26,14 @@
     "artifact_ref": {
       "type": ["string", "null"],
       "description": "产物引用（原始事件文件 / 火焰图）。"
+    },
+    "source": {
+      "type": "string",
+      "description": "采集来源（可选，不校验）：如 manage-agent/ebpf-sensor、system-monitor。事件自带时，转证据优先用事件里的。"
+    },
+    "resource_id": {
+      "type": "string",
+      "description": "被观测资源（可选，不校验）：如 res_node_01、res_docker_3d07bc472149。事件自带时，转证据优先用事件里的。"
     }
   },
   "x-error-codes": {
@@ -70,5 +78,21 @@
     "histogram_bad_bucket": "桶缺 le 或 count",
     "histogram_le_not_ascending": "le 未严格升序",
     "histogram_count_decreasing": "累计计数回退"
+  },
+  "x-histogram-batch": {
+    "title": "直方图批次承载方式（manage-agent#19 第 3 条的书面结论）",
+    "description": "延迟类直方图批次以「单值代表 + 产物引用」承载：value = 代表分位估计（p99），完整直方图（buckets）走 artifact_ref 指向的文件，该文件必须符合 x-histogram 规则。不把 buckets 内联进 value —— Evidence Contract 规定 quality=valid 必须带 value，内联会逼出「有直方图就没 value」的特例。",
+    "required": ["value", "artifact_ref"],
+    "value": {
+      "type": "number",
+      "description": "代表分位估计（p99）。",
+      "minimum": 0
+    },
+    "artifact_ref": {
+      "type": "string",
+      "description": "完整直方图文件路径（内容遵循 x-histogram）。"
+    },
+    "representative_quantile": "p99",
+    "quantile_approximation": "取累计计数首次达到 ceil(total*q) 的桶上界（保守不夸大）"
   }
 }

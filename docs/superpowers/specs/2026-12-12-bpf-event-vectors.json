@@ -195,6 +195,55 @@
         "unit": "nanoseconds",
         "artifact_ref": 7
       }
+    },
+    {
+      "name": "event_with_identity_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "net.tcp_retrans",
+        "observed_at": "2026-12-12T00:00:07Z",
+        "value": 5,
+        "unit": "count",
+        "source": "manage-agent/ebpf-sensor",
+        "resource_id": "res_node_01"
+      }
+    },
+    {
+      "name": "unknown_fields_are_ignored",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "memory.oom",
+        "observed_at": "2026-12-12T00:00:08Z",
+        "value": 2,
+        "unit": "count",
+        "future_field": { "anything": true }
+      }
+    },
+    {
+      "name": "histogram_batch_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.latency",
+        "observed_at": "2026-12-12T00:00:04Z",
+        "value": 100,
+        "unit": "microseconds",
+        "artifact_ref": "artifact_hist_001"
+      }
+    },
+    {
+      "name": "histogram_batch_inline_buckets_rejected",
+      "expect": "invalid",
+      "error_code": "value_not_number",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.latency",
+        "observed_at": "2026-12-12T00:00:05Z",
+        "value": { "buckets": [ { "le": 10, "count": 1 } ] },
+        "unit": "microseconds"
+      }
     }
   ],
   "histogram_cases": [
@@ -248,6 +297,38 @@
       "expect": "invalid",
       "error_code": "histogram_bad_bucket",
       "histogram": { "buckets": [ { "le": 10 } ] }
+    }
+  ],
+  "histogram_batches": [
+    {
+      "name": "batch_blockio_latency",
+      "kind": "blockio.latency",
+      "unit": "microseconds",
+      "observed_at": "2026-12-12T00:00:04Z",
+      "artifact_ref": "artifact_hist_001",
+      "expect_value": 100,
+      "histogram": {
+        "buckets": [
+          { "le": 10, "count": 2 },
+          { "le": 50, "count": 6 },
+          { "le": 100, "count": 10 }
+        ]
+      }
+    },
+    {
+      "name": "batch_sched_runqlat",
+      "kind": "sched.runqlat",
+      "unit": "nanoseconds",
+      "observed_at": "2026-12-12T00:00:06Z",
+      "artifact_ref": "artifact_hist_002",
+      "expect_value": 20,
+      "histogram": {
+        "buckets": [
+          { "le": 10, "count": 5 },
+          { "le": 20, "count": 10 },
+          { "le": 100, "count": 10 }
+        ]
+      }
     }
   ]
 }
