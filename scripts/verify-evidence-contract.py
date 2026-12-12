@@ -8,7 +8,9 @@
   2. quality 非 valid 且缺 reason ⇒ 工具拒绝（不伪造能力）；
   3. unsupported 证据带原因且不带读数；
   4. 证据按 resource_id 聚合，多主机不串味；
-  5. 方案可绑定 evidence_id，未知编号被拒。
+  5. 方案可绑定 evidence_id，未知编号被拒；
+  6. eBPF 能力按特性位探测并产出 capability.ebpf.* 证据（#43）；
+  7. 内核观测 kind（sched.runqlat 等）符合证据契约（#43）。
 """
 
 import json
@@ -108,6 +110,39 @@ def main():
               all(str(e.get("resource_id", "")).startswith("res_") for e in cev), str(cev)[:160])
         check("能力证据 kind 为 capability.*",
               all(str(e.get("kind", "")).startswith("capability.") for e in cev), str(cev)[:160])
+
+        # eBPF 能力面（#43）：逐特性位探测 + 证据契约 + 共享 kind 表
+        ebpf, _ = rpc(proc, 10, "ebpf_doctor", {})
+        feats = ebpf.get("features", [])
+        check("ebpf_doctor 逐特性位探测", len(feats) >= 5, str(feats)[:160])
+        check("特性位带 required 标记", all("required" in f for f in feats), str(feats)[:160])
+        check("特性位都带探测依据", all(str(f.get("detail", "")).strip() for f in feats), str(feats)[:160])
+        eev = ebpf.get("evidence", [])
+        check("ebpf_doctor 产出契约证据", len(eev) > 0, str(ebpf)[:160])
+        check("特性证据 kind 为 capability.ebpf.*",
+              all(str(e.get("kind", "")).startswith("capability.ebpf.") for e in eev), str(eev)[:160])
+        eev_no_reason = [e for e in eev
+                         if e.get("quality") == "unsupported" and not str(e.get("reason") or "").strip()]
+        check("不支持的特性必须带原因", not eev_no_reason, str(eev_no_reason)[:160])
+        kinds = {k.get("kind") for k in ebpf.get("event_kinds", {}).get("kinds", [])}
+        check("共享事件 kind 表齐备",
+              {"sched.runqlat", "blockio.latency", "net.tcp_retrans", "memory.oom"} <= kinds,
+              str(sorted(kinds)))
+
+        # 内核观测 kind 进入证据契约（#43）
+        for i, (kind, unit, value) in enumerate([
+            ("sched.runqlat", "nanoseconds", 1234),
+            ("blockio.latency", "microseconds", 850),
+            ("net.tcp_retrans", "count", 3),
+            ("memory.oom", "count", 1),
+        ]):
+            got, _ = rpc(proc, 20 + i, "diag_add_evidence", {
+                "session": sid["session"], "fact": f"{kind} 读数", "kind": kind,
+                "value": value, "unit": unit,
+            })
+            check(f"内核观测 kind {kind} 符合契约",
+                  got.get("kind") == kind and got.get("quality") == "valid",
+                  json.dumps(got, ensure_ascii=False))
 
         plan, _ = rpc(proc, 7, "diag_submit_plan", {
             "session": sid["session"], "description": "限流 media",

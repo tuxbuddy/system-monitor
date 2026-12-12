@@ -17,6 +17,7 @@ cargo clippy --workspace --no-default-features --all-targets -- -D warnings
 
 cargo deny check licenses bans                      # 改依赖后
 cargo audit                                         # 改依赖后
+cd interop/bpf-schema-go && go test ./...            # BPF 事件契约跨语言一致性（#43）
 ```
 
 - GUI 构建需要系统库：`libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev pkg-config`（CI 用这组）。
@@ -40,6 +41,8 @@ apps/monitor            system-monitor 二进制入口（TUI/GUI/MCP/mcp-approve
             └─ crates/monitor-core  纯逻辑：策略、PSI 解析、SSH 目标校验、文件原子写、证据契约
 crates/monitor-agent     受管 Agent（独立；单机主程序不得依赖它）
                         #38 起含真实 mTLS 传输（rustls）：仅此一处允许引入 TLS 依赖
+interop/bpf-schema-go    BPF 事件契约的 Go 参考实现（#43）：与 Rust 侧跑同一份黄金向量，
+                        跨语言一致性判定；stdlib 零依赖，不参与 Rust 构建
 ```
 
 - 新增跨层能力先判断属于哪层；纯函数解析放 `monitor-core` 或对应 crate 的纯模块，便于单测。
@@ -57,7 +60,7 @@ crates/monitor-agent     受管 Agent（独立；单机主程序不得依赖它�
 3. **默认只读**：MCP 默认 `readonly`；策略裁决在服务端，工具注解只是提示。破坏性动作（KILL、进程树、删除分组）必须按 L3 处理并支持一次性 `approval_token`。
 4. **SSH 目标先校验**：远端主机必须经 `SshTarget::parse`，不得把用户输入拼进 shell；远端命令一律只读或经统一动作层。
 5. **不提权**：GUI/TUI 本身不提权；tracefs 探针只经 root helper 的 unix socket（`scripts/install-probe-helper.sh`）。
-6. **不伪造能力**：PSI、BTF、uprobe、memory cgroup 等不可用时必须显式标记 `unsupported`/原因，不能返回 0 或“看起来正常”的数据。远端采集失败要带 `stale` 与 `last_error`。能力矩阵与探针结果同样按证据契约（`monitor_core::evidence`）产出 `quality` + `reason`。
+6. **不伪造能力**：PSI、BTF、uprobe、memory cgroup 等不可用时必须显式标记 `unsupported`/原因，不能返回 0 或“看起来正常”的数据。远端采集失败要带 `stale` 与 `last_error`。能力矩阵与探针结果同样按证据契约（`monitor_core::evidence`）产出 `quality` + `reason`。eBPF 能力按**特性位**逐项探测（不用内核版本整体门限），与 manage-agent 共享同一张表（见 `docs/probe-ownership.md`）。
 指标导出（`/metrics`）同样不伪造：不支持的传感器不输出 Prometheus 序列（availability 标 0），
 JSON 输出 `null` + `unsupported` 列表。
 7. **测试隔离**：会写 `$HOME` 的测试用 `SM_HOME` 指向临时目录，并在触碰进程级环境变量时加全局锁；不要依赖真实用户目录内容。

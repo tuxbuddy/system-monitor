@@ -6,6 +6,7 @@ pub mod config;
 pub mod evidence;
 pub mod fsutil;
 pub mod mcppolicy;
+pub mod probeschema;
 pub mod psi;
 pub mod schedstate;
 pub mod sshtarget;

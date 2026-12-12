@@ -535,11 +535,13 @@ impl Server {
                 }))
             }
             "ebpf_doctor" => {
-                // eBPF 实验能力矩阵（#27）:不支持时明确列出原因
+                // eBPF 能力矩阵（#27 → #43）：逐特性位探测 + 证据契约产出
                 let cap = monitor_linux::ebpf::detect();
                 let mut v = cap.to_json();
                 v["limits"] = monitor_linux::ebpf::ResourceLimits::from_env().to_json();
                 v["experiments"] = monitor_linux::ebpf::experiments_json();
+                v["event_kinds"] = monitor_linux::ebpf::event_kind_table_json();
+                v["evidence"] = evidence_json(&cap.to_evidence(&resource_id_for(None), "system-monitor"));
                 Ok(v)
             }
             // ---- 诊断会话（#25）----
@@ -1415,7 +1417,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "ebpf_doctor",
-            "eBPF 实验能力矩阵:内核版本/BTF/bpf(2)/perf/tracefs 逐项检查,不满足时列出原因;附三个首批场景的实验定义与资源上限。",
+            "eBPF 能力矩阵:逐特性位(bpf(2)/tracepoint/kprobe/BTF/ringbuf/perfbuf/fentry)探测并给出依据,不满足时按证据契约标记 unsupported+原因;附三个首批场景、共享事件 kind 命名表与资源上限。",
             json!({}),
             &[],
         ),

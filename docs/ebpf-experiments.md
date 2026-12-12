@@ -8,13 +8,31 @@
 
 ## 能力矩阵（`system_monitor ebpf_doctor` / MCP `ebpf_doctor`）
 
-| 检查项 | 前提 | 不满足时 |
-| --- | --- | --- |
-| kernel_version | ≥ 5.8 | 报告实际版本并停止 |
-| btf | /sys/kernel/btf/vmlinux | CO-RE 不可用，报 unsupported |
-| bpf_syscall | bpf(2) 可达（seccomp 放行） | 报告被禁 |
-| perf_events | /sys/kernel/perf_event_paranoid 存在 | 报告缺失 |
-| tracefs | 已挂载 | 实验与回退路径均不可用 |
+**逐特性位探测**（#43）：不再用「内核 ≥ 5.8」整体放行或整体拒绝；每个特性位单独
+给结论与探测依据，不可用时按证据契约输出 `quality=unsupported` + `reason`。
+
+| 特性位 | 判定依据 | 必需 | 不满足时 |
+| --- | --- | --- | --- |
+| bpf_syscall | bpf(2) 可达（ENOSYS 判不可用，EPERM/EINVAL 视为可达） | 是 | 报告被禁，unsupported + 原因 |
+| tracepoint | tracefs 已挂载且 available_events 含 sched:sched_switch | 是 | 实验路径不可用，unsupported + 原因 |
+| kprobe | tracefs 下 kprobe_events 存在 | 是 | 报告缺失，unsupported + 原因 |
+| btf_core | /sys/kernel/btf/vmlinux 存在 | 否 | CO-RE 不可用，unsupported + 原因 |
+| ringbuf | 内核 ≥ 5.8（上游引入版本） | 否 | 回退 perf buffer，unsupported + 原因 |
+| perfbuf | 内核 ≥ 4.18 且 /sys/kernel/perf_event_paranoid 存在 | 否 | 报告缺失，unsupported + 原因 |
+| fentry | BTF 可用且内核 ≥ 5.5 | 否 | 报告不可用，unsupported + 原因 |
+
+必需特性全绿才判 `supported`；版本号只作为「该特性的上游引入版本」参与判定。
+
+## 共享事件契约（#43，与 manage-agent 的 ebpf-sensor 同一份）
+
+- 线格式：`bpf-event/v1`，机器可读契约
+  `docs/superpowers/specs/2026-12-12-bpf-event-schema.json`；
+- kind 命名表：`sched.runqlat`（nanoseconds）、`blockio.latency`（microseconds）、
+  `net.tcp_retrans`（count）、`memory.oom`（count）；
+- 直方图桶定义共享：`le` 严格升序、`count` 累计且不回退；
+- 黄金向量 `2026-12-12-bpf-event-vectors.json` 由 Rust 与 Go 两侧同跑
+  （`interop/bpf-schema-go/`），错误码一致才算契约没漂移；
+- 探针所有权与共存规则见 `docs/probe-ownership.md`。
 
 ## 资源上限（可配置）
 

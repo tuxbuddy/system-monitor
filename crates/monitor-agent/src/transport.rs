@@ -1,4 +1,8 @@
-//! 传输抽象：进程内实现（仿真测试/PoC）；mTLS 网络传输为后续接入点。
+//! 传输抽象：**进程内实现**（仿真测试/PoC）与**真实 mTLS 网络传输**
+//! （见 `crate::mtls`，#38 已落地：双向认证 / 指纹身份 / CRL 吊销 / 离线补发去重）。
+//!
+//! 本模块只定义 trait 与进程内实现；网络实现由 `mtls::MtlsTransport` 提供，
+//! 两者语义差异见 `mtls` 模块注释（send = 受理、recv = 查看待补发、flush_pending = 补发）。
 
 use crate::types::Task;
 use monitor_core::sshtarget::SshTarget;

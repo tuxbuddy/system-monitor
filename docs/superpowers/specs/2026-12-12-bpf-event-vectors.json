@@ -1,0 +1,253 @@
+{
+  "schema": "bpf-event/v1",
+  "note": "跨语言黄金向量：Rust（crates/monitor-core/tests/bpf_schema_vectors.rs）与 Go（interop/bpf-schema-go）跑同一份文件；expect=invalid 时 error_code 必须两侧一致。",
+  "kinds": [
+    { "kind": "sched.runqlat", "unit": "nanoseconds", "description": "运行队列等待延迟" },
+    { "kind": "blockio.latency", "unit": "microseconds", "description": "块 I/O 延迟" },
+    { "kind": "net.tcp_retrans", "unit": "count", "description": "TCP 重传次数" },
+    { "kind": "memory.oom", "unit": "count", "description": "OOM 事件次数" }
+  ],
+  "event_cases": [
+    {
+      "name": "sched_runqlat_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.runqlat",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "value": 1234,
+        "unit": "nanoseconds",
+        "labels": { "pid": 42, "comm": "ffmpeg" }
+      }
+    },
+    {
+      "name": "blockio_latency_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.latency",
+        "observed_at": "2026-12-12T00:00:01Z",
+        "value": 850,
+        "unit": "microseconds",
+        "artifact_ref": "artifact_blk_001"
+      }
+    },
+    {
+      "name": "tcp_retrans_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "net.tcp_retrans",
+        "observed_at": "2026-12-12T00:00:02Z",
+        "value": 3,
+        "unit": "count"
+      }
+    },
+    {
+      "name": "memory_oom_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "memory.oom",
+        "observed_at": "2026-12-12T00:00:03Z",
+        "value": 1,
+        "unit": "count",
+        "labels": { "pid": 4242, "comm": "oom-killer" }
+      }
+    },
+    {
+      "name": "unknown_kind",
+      "expect": "invalid",
+      "error_code": "unknown_kind",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.unknown",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "value": 1,
+        "unit": "nanoseconds"
+      }
+    },
+    {
+      "name": "schema_mismatch",
+      "expect": "invalid",
+      "error_code": "schema_mismatch",
+      "event": {
+        "schema": "bpf-event/v2",
+        "kind": "sched.runqlat",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "value": 1,
+        "unit": "nanoseconds"
+      }
+    },
+    {
+      "name": "missing_schema",
+      "expect": "invalid",
+      "error_code": "missing_schema",
+      "event": {
+        "kind": "sched.runqlat",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "value": 1,
+        "unit": "nanoseconds"
+      }
+    },
+    {
+      "name": "missing_kind",
+      "expect": "invalid",
+      "error_code": "missing_kind",
+      "event": {
+        "schema": "bpf-event/v1",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "value": 1,
+        "unit": "nanoseconds"
+      }
+    },
+    {
+      "name": "missing_observed_at",
+      "expect": "invalid",
+      "error_code": "missing_observed_at",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.runqlat",
+        "value": 1,
+        "unit": "nanoseconds"
+      }
+    },
+    {
+      "name": "bad_observed_at",
+      "expect": "invalid",
+      "error_code": "bad_observed_at",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.runqlat",
+        "observed_at": "2026-12-12 00:00:00",
+        "value": 1,
+        "unit": "nanoseconds"
+      }
+    },
+    {
+      "name": "missing_value",
+      "expect": "invalid",
+      "error_code": "missing_value",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.runqlat",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "unit": "nanoseconds"
+      }
+    },
+    {
+      "name": "value_not_number",
+      "expect": "invalid",
+      "error_code": "value_not_number",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.runqlat",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "value": "1234",
+        "unit": "nanoseconds"
+      }
+    },
+    {
+      "name": "missing_unit",
+      "expect": "invalid",
+      "error_code": "missing_unit",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.runqlat",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "value": 1
+      }
+    },
+    {
+      "name": "unit_mismatch",
+      "expect": "invalid",
+      "error_code": "unit_mismatch",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.runqlat",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "value": 1,
+        "unit": "milliseconds"
+      }
+    },
+    {
+      "name": "bad_labels",
+      "expect": "invalid",
+      "error_code": "bad_labels",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.runqlat",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "value": 1,
+        "unit": "nanoseconds",
+        "labels": { "pid": { "nested": 1 } }
+      }
+    },
+    {
+      "name": "bad_artifact_ref",
+      "expect": "invalid",
+      "error_code": "bad_artifact_ref",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.runqlat",
+        "observed_at": "2026-12-12T00:00:00Z",
+        "value": 1,
+        "unit": "nanoseconds",
+        "artifact_ref": 7
+      }
+    }
+  ],
+  "histogram_cases": [
+    {
+      "name": "hist_ok",
+      "expect": "valid",
+      "histogram": {
+        "buckets": [
+          { "le": 10, "count": 5 },
+          { "le": 20, "count": 10 },
+          { "le": 100, "count": 10 }
+        ]
+      }
+    },
+    {
+      "name": "hist_le_not_ascending",
+      "expect": "invalid",
+      "error_code": "histogram_le_not_ascending",
+      "histogram": {
+        "buckets": [
+          { "le": 10, "count": 1 },
+          { "le": 5, "count": 2 }
+        ]
+      }
+    },
+    {
+      "name": "hist_count_decreasing",
+      "expect": "invalid",
+      "error_code": "histogram_count_decreasing",
+      "histogram": {
+        "buckets": [
+          { "le": 10, "count": 5 },
+          { "le": 20, "count": 2 }
+        ]
+      }
+    },
+    {
+      "name": "hist_empty_buckets",
+      "expect": "invalid",
+      "error_code": "histogram_empty_buckets",
+      "histogram": { "buckets": [] }
+    },
+    {
+      "name": "hist_missing_buckets",
+      "expect": "invalid",
+      "error_code": "histogram_missing_buckets",
+      "histogram": { "unit": "nanoseconds" }
+    },
+    {
+      "name": "hist_bad_bucket",
+      "expect": "invalid",
+      "error_code": "histogram_bad_bucket",
+      "histogram": { "buckets": [ { "le": 10 } ] }
+    }
+  ]
+}

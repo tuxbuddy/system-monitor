@@ -43,7 +43,7 @@ system-monitor mcp --mcp-policy=trusted    # 全放行（仅限受控环境）
 | `system_load` | 1/5/15 分钟负载、运行时长、进程数、CPU 占用 | `host?` |
 | `host_capabilities` | cgroup/PSI/BTF/tracefs/thermal/cpufreq/RAPL 等真实能力 | `host?` |
 | `psi_status` | cpu/memory/io 压力（some/full avg10/60/300），不支持时明确标记 | — |
-| `ebpf_doctor` | eBPF 能力矩阵与实验定义 | — |
+| `ebpf_doctor` | eBPF 特性位能力矩阵（bpf(2)/tracepoint/kprobe/BTF/ringbuf/perfbuf/fentry）+ 证据契约产出 + 共享事件 kind 表 | — |
 
 ### 进程（读 L0，写 L2/L3）
 
@@ -127,6 +127,9 @@ system-monitor mcp --mcp-policy=trusted    # 全放行（仅限受控环境）
 - `resource_id` 绑定被观测资源：省略时由 `host` 推导（`local` → `res_local`），
   多主机排查时务必带上 `host`，否则证据无法归因。
 - `kind` 用点号命名空间（`cpu.throttling` / `psi.cpu.some` / `memory.pressure` / `capability.psi` / `probe.hits`）。
+- eBPF 能力按**特性位**产出 `capability.ebpf.<特性>` 证据（可用=valid，不可用=unsupported+原因）；
+  内核观测事件使用共享 kind（`sched.runqlat` / `blockio.latency` / `net.tcp_retrans` / `memory.oom`），
+  与 manage-agent 的 ebpf-sensor 同一份契约（`bpf-event/v1`），详见 `docs/probe-ownership.md`。
 - 方案通过 `diag_submit_plan` 的 `evidence_ids` 绑定证据（省略则默认引用全部），
   诊断结论因此能追溯到具体 `evidence_id`。
 

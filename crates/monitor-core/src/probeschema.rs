@@ -1,0 +1,455 @@
+//! 共享 BPF 事件契约（#43）：与 manage-agent 的 ebpf-sensor 对齐的线格式、
+//! kind 命名表与直方图桶定义。
+//!
+//! 单一真相源分三层：
+//! - 本模块：Rust 侧的字段规则、kind 与单位（可执行、可单测）；
+//! - 机器可读契约：docs/superpowers/specs/2026-12-12-bpf-event-schema.json；
+//! - 黄金向量：docs/superpowers/specs/2026-12-12-bpf-event-vectors.json。
+//!
+//! Rust 与 Go 两侧跑同一份向量（跨语言解析一致性测试；Go 参考实现见
+//! interop/bpf-schema-go/），避免两侧各写一套解析器后悄悄漂移。
+//! 校验失败用**稳定错误码**表达（见 EventError::code），中文说明只用于展示，
+//! 不参与一致性判定。
+//!
+//! 边界：本模块只定义与校验线格式，不加载 BPF 程序、不采集内核数据；
+//! 事件由 BPF 侧产出（system-monitor 的 eBPF 实验，或 manage-agent 的
+//! ebpf-sensor），再按证据契约落到 EvidenceRecord。
+
+use serde_json::{json, Value};
+
+use crate::evidence::{self, EvidenceRecord, Quality};
+
+/// 线格式版本标识（两侧必须一致）。
+pub const SCHEMA_ID: &str = "bpf-event/v1";
+
+/// 一类内核观测事件：kind、单位与说明。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventKind {
+    /// 事件 kind（小写点号命名空间，遵循 Evidence Contract 的 kind 规则）。
+    pub kind: &'static str,
+    /// 值的单位（两侧必须一致）。
+    pub unit: &'static str,
+    /// 人可读说明。
+    pub description: &'static str,
+}
+
+/// 首批四类内核观测事件（调度延迟 / 块 I/O 延迟 / TCP 重传 / OOM）。
+pub const EVENT_KINDS: &[EventKind] = &[
+    EventKind { kind: "sched.runqlat", unit: "nanoseconds", description: "运行队列等待延迟" },
+    EventKind { kind: "blockio.latency", unit: "microseconds", description: "块 I/O 延迟" },
+    EventKind { kind: "net.tcp_retrans", unit: "count", description: "TCP 重传次数" },
+    EventKind { kind: "memory.oom", unit: "count", description: "OOM 事件次数" },
+];
+
+/// 契约校验失败（错误码跨语言稳定，展示文案可本地化）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventError {
+    /// 顶层不是 JSON 对象。
+    NotObject,
+    /// 缺少 schema 字段。
+    MissingSchema,
+    /// schema 版本不匹配。
+    SchemaMismatch,
+    /// 缺少 kind 字段。
+    MissingKind,
+    /// kind 不在共享命名表内。
+    UnknownKind,
+    /// 缺少 observed_at 字段。
+    MissingObservedAt,
+    /// observed_at 不是 RFC3339 UTC。
+    BadObservedAt,
+    /// 缺少 value 字段。
+    MissingValue,
+    /// value 不是数值。
+    ValueNotNumber,
+    /// 缺少 unit 字段。
+    MissingUnit,
+    /// unit 与 kind 的单位不一致。
+    UnitMismatch,
+    /// labels 结构非法。
+    BadLabels,
+    /// artifact_ref 类型非法。
+    BadArtifactRef,
+    /// 直方图不是 JSON 对象。
+    HistogramNotObject,
+    /// 直方图缺少 buckets 数组。
+    HistogramMissingBuckets,
+    /// 直方图 buckets 为空。
+    HistogramEmptyBuckets,
+    /// 桶结构非法（缺 le 或 count）。
+    HistogramBadBucket,
+    /// 桶上界未严格升序。
+    HistogramLeNotAscending,
+    /// 累计计数出现回退。
+    HistogramCountDecreasing,
+}
+
+impl EventError {
+    /// 稳定错误码（跨语言一致性判定用，勿随意改动）。
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotObject => "not_object",
+            Self::MissingSchema => "missing_schema",
+            Self::SchemaMismatch => "schema_mismatch",
+            Self::MissingKind => "missing_kind",
+            Self::UnknownKind => "unknown_kind",
+            Self::MissingObservedAt => "missing_observed_at",
+            Self::BadObservedAt => "bad_observed_at",
+            Self::MissingValue => "missing_value",
+            Self::ValueNotNumber => "value_not_number",
+            Self::MissingUnit => "missing_unit",
+            Self::UnitMismatch => "unit_mismatch",
+            Self::BadLabels => "bad_labels",
+            Self::BadArtifactRef => "bad_artifact_ref",
+            Self::HistogramNotObject => "histogram_not_object",
+            Self::HistogramMissingBuckets => "histogram_missing_buckets",
+            Self::HistogramEmptyBuckets => "histogram_empty_buckets",
+            Self::HistogramBadBucket => "histogram_bad_bucket",
+            Self::HistogramLeNotAscending => "histogram_le_not_ascending",
+            Self::HistogramCountDecreasing => "histogram_count_decreasing",
+        }
+    }
+}
+
+impl std::fmt::Display for EventError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match self {
+            Self::NotObject => "事件必须是 JSON 对象",
+            Self::MissingSchema => "事件缺少 schema 字段",
+            Self::SchemaMismatch => "schema 版本必须是 bpf-event/v1",
+            Self::MissingKind => "事件缺少 kind 字段",
+            Self::UnknownKind => "kind 不在共享命名表内",
+            Self::MissingObservedAt => "事件缺少 observed_at 字段",
+            Self::BadObservedAt => "observed_at 需为 RFC3339 UTC",
+            Self::MissingValue => "事件缺少 value 字段",
+            Self::ValueNotNumber => "value 必须是数值",
+            Self::MissingUnit => "事件缺少 unit 字段",
+            Self::UnitMismatch => "unit 与 kind 的单位不一致",
+            Self::BadLabels => "labels 结构非法（键非空、值只能是字符串/数值/布尔）",
+            Self::BadArtifactRef => "artifact_ref 只能是字符串或 null",
+            Self::HistogramNotObject => "直方图必须是 JSON 对象",
+            Self::HistogramMissingBuckets => "直方图缺少 buckets 数组",
+            Self::HistogramEmptyBuckets => "直方图 buckets 不能为空",
+            Self::HistogramBadBucket => "桶必须含数值 le 与非负整数 count",
+            Self::HistogramLeNotAscending => "桶上界 le 必须严格升序",
+            Self::HistogramCountDecreasing => "累计计数不能回退",
+        };
+        write!(f, "{msg}")
+    }
+}
+
+/// 查 kind 对应的定义。
+pub fn kind_of(kind: &str) -> Option<&'static EventKind> {
+    EVENT_KINDS.iter().find(|k| k.kind == kind)
+}
+
+/// kind 命名表（JSON）：两侧共享的 kind 与单位映射。
+pub fn kind_table_json() -> Value {
+    json!({
+        "schema": SCHEMA_ID,
+        "kinds": EVENT_KINDS
+            .iter()
+            .map(|k| json!({"kind": k.kind, "unit": k.unit, "description": k.description}))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// 校验一条 BPF 事件（线格式 v1）。
+///
+/// 规则：schema 版本必须匹配；kind 必须在共享命名表内；observed_at 必须是
+/// RFC3339 UTC；value 必须是数值；unit 必须与 kind 的单位一致；labels 只允许
+/// 字符串/数值/布尔值；artifact_ref 只允许字符串或 null。
+pub fn validate_event(v: &Value) -> Result<(), EventError> {
+    let Some(obj) = v.as_object() else {
+        return Err(EventError::NotObject);
+    };
+    match obj.get("schema").and_then(|s| s.as_str()) {
+        Some(s) if s == SCHEMA_ID => {}
+        Some(_) => return Err(EventError::SchemaMismatch),
+        None => return Err(EventError::MissingSchema),
+    }
+    let Some(kind) = obj.get("kind").and_then(|s| s.as_str()) else {
+        return Err(EventError::MissingKind);
+    };
+    let Some(ek) = kind_of(kind) else {
+        return Err(EventError::UnknownKind);
+    };
+    let Some(observed_at) = obj.get("observed_at").and_then(|s| s.as_str()) else {
+        return Err(EventError::MissingObservedAt);
+    };
+    if evidence::parse_rfc3339_utc(observed_at).is_none() {
+        return Err(EventError::BadObservedAt);
+    }
+    let Some(value) = obj.get("value") else {
+        return Err(EventError::MissingValue);
+    };
+    if !value.is_number() {
+        return Err(EventError::ValueNotNumber);
+    }
+    match obj.get("unit").and_then(|s| s.as_str()) {
+        Some(u) if u == ek.unit => {}
+        Some(_) => return Err(EventError::UnitMismatch),
+        None => return Err(EventError::MissingUnit),
+    }
+    if let Some(labels) = obj.get("labels") {
+        let Some(lobj) = labels.as_object() else {
+            return Err(EventError::BadLabels);
+        };
+        for (k, val) in lobj {
+            if k.trim().is_empty() {
+                return Err(EventError::BadLabels);
+            }
+            if !(val.is_string() || val.is_number() || val.is_boolean()) {
+                return Err(EventError::BadLabels);
+            }
+        }
+    }
+    if let Some(a) = obj.get("artifact_ref")
+        && !a.is_null() && !a.is_string()
+    {
+        return Err(EventError::BadArtifactRef);
+    }
+    Ok(())
+}
+
+/// 事件 → 证据契约记录（quality=valid）。
+///
+/// 校验不通过直接返回错误：不允许把不合规事件降级塞进证据链。
+pub fn event_to_evidence(
+    v: &Value,
+    resource_id: &str,
+    source: &str,
+    seq: u64,
+) -> Result<EvidenceRecord, String> {
+    validate_event(v).map_err(|e| e.to_string())?;
+    let obj = v.as_object().ok_or("事件必须是 JSON 对象")?;
+    let kind = obj.get("kind").and_then(|s| s.as_str()).unwrap_or_default().to_string();
+    let unit = obj.get("unit").and_then(|s| s.as_str()).unwrap_or_default().to_string();
+    let observed_at = obj.get("observed_at").and_then(|s| s.as_str()).unwrap_or_default().to_string();
+    let value = obj.get("value").cloned().unwrap_or(Value::Null);
+    let mut rec = EvidenceRecord::new(&evidence::evidence_id(seq), resource_id, source, &kind);
+    rec.observed_at = observed_at;
+    rec.value = Some(value);
+    rec.unit = Some(unit);
+    rec.quality = Quality::Valid;
+    rec.artifact_ref = obj.get("artifact_ref").and_then(|s| s.as_str()).map(str::to_string);
+    rec.validate().map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+/// 校验直方图（桶定义共享）。
+///
+/// 规则：buckets 非空；每桶有数值 le 与非负整数 count；le 严格升序；
+/// count 为累计值且不减。
+pub fn validate_histogram(v: &Value) -> Result<(), EventError> {
+    let Some(obj) = v.as_object() else {
+        return Err(EventError::HistogramNotObject);
+    };
+    let Some(buckets) = obj.get("buckets").and_then(|b| b.as_array()) else {
+        return Err(EventError::HistogramMissingBuckets);
+    };
+    if buckets.is_empty() {
+        return Err(EventError::HistogramEmptyBuckets);
+    }
+    let mut last_le: Option<f64> = None;
+    let mut last_count: u64 = 0;
+    for (i, b) in buckets.iter().enumerate() {
+        let Some(bo) = b.as_object() else {
+            return Err(EventError::HistogramBadBucket);
+        };
+        let Some(le) = bo.get("le").and_then(|x| x.as_f64()) else {
+            return Err(EventError::HistogramBadBucket);
+        };
+        let Some(count) = bo.get("count").and_then(|x| x.as_u64()) else {
+            return Err(EventError::HistogramBadBucket);
+        };
+        if let Some(prev) = last_le
+            && le <= prev
+        {
+            return Err(EventError::HistogramLeNotAscending);
+        }
+        if i > 0 && count < last_count {
+            return Err(EventError::HistogramCountDecreasing);
+        }
+        last_le = Some(le);
+        last_count = count;
+    }
+    Ok(())
+}
+
+/// 直方图摘要（分位数以桶上界近似，保守不夸大）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HistogramSummary {
+    /// 桶数量。
+    pub buckets: usize,
+    /// 累计计数（末桶）。
+    pub total_count: u64,
+    /// p50 估计（单位由 kind 决定）。
+    pub p50: f64,
+    /// p99 估计。
+    pub p99: f64,
+}
+
+/// 直方图 → 分位数摘要。
+pub fn histogram_summary(v: &Value) -> Result<HistogramSummary, EventError> {
+    validate_histogram(v)?;
+    let buckets = v
+        .get("buckets")
+        .and_then(|b| b.as_array())
+        .ok_or(EventError::HistogramMissingBuckets)?;
+    let total_count = buckets
+        .last()
+        .and_then(|b| b.get("count"))
+        .and_then(|c| c.as_u64())
+        .unwrap_or(0);
+    let quantile = |q: f64| -> f64 {
+        if total_count == 0 {
+            return 0.0;
+        }
+        let target = (total_count as f64 * q).ceil() as u64;
+        for b in buckets {
+            let le = b.get("le").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let count = b.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
+            if count >= target {
+                return le;
+            }
+        }
+        buckets
+            .last()
+            .and_then(|b| b.get("le"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0)
+    };
+    Ok(HistogramSummary {
+        buckets: buckets.len(),
+        total_count,
+        p50: quantile(0.5),
+        p99: quantile(0.99),
+    })
+}
+
+/// 直方图 → 证据契约记录（value 取 p99 估计，原始直方图由 artifact_ref 指回）。
+pub fn histogram_to_evidence(
+    v: &Value,
+    kind: &str,
+    resource_id: &str,
+    source: &str,
+    seq: u64,
+    artifact_ref: Option<String>,
+) -> Result<EvidenceRecord, String> {
+    let Some(ek) = kind_of(kind) else {
+        return Err(format!("未知 kind：{kind}"));
+    };
+    let summary = histogram_summary(v).map_err(|e| e.to_string())?;
+    let mut rec = EvidenceRecord::new(&evidence::evidence_id(seq), resource_id, source, ek.kind);
+    rec.value = Some(json!(summary.p99));
+    rec.unit = Some(ek.unit.to_string());
+    rec.quality = Quality::Valid;
+    rec.artifact_ref = artifact_ref;
+    rec.validate().map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_event() -> Value {
+        json!({
+            "schema": SCHEMA_ID,
+            "kind": "sched.runqlat",
+            "observed_at": "2026-12-12T00:00:00Z",
+            "value": 1234,
+            "unit": "nanoseconds",
+            "labels": {"pid": 42, "comm": "ffmpeg"},
+        })
+    }
+
+    #[test]
+    fn kind_table_is_unique_and_valid() {
+        let mut seen: Vec<&str> = Vec::new();
+        for k in EVENT_KINDS {
+            assert!(!seen.contains(&k.kind), "kind 重复：{}", k.kind);
+            assert!(evidence::is_valid_kind(k.kind), "kind 不符合契约命名：{}", k.kind);
+            assert!(!k.unit.is_empty());
+            seen.push(k.kind);
+        }
+    }
+
+    #[test]
+    fn valid_event_passes() {
+        assert!(validate_event(&ok_event()).is_ok());
+    }
+
+    #[test]
+    fn unknown_kind_rejected() {
+        let mut e = ok_event();
+        e["kind"] = json!("sched.unknown");
+        assert_eq!(validate_event(&e), Err(EventError::UnknownKind));
+    }
+
+    #[test]
+    fn unit_must_match_kind() {
+        let mut e = ok_event();
+        e["unit"] = json!("milliseconds");
+        assert_eq!(validate_event(&e), Err(EventError::UnitMismatch));
+    }
+
+    #[test]
+    fn bad_timestamp_rejected() {
+        let mut e = ok_event();
+        e["observed_at"] = json!("2026-12-12 00:00:00");
+        assert_eq!(validate_event(&e), Err(EventError::BadObservedAt));
+    }
+
+    #[test]
+    fn schema_version_must_match() {
+        let mut e = ok_event();
+        e["schema"] = json!("bpf-event/v2");
+        assert_eq!(validate_event(&e), Err(EventError::SchemaMismatch));
+    }
+
+    #[test]
+    fn error_codes_are_stable() {
+        assert_eq!(EventError::UnknownKind.code(), "unknown_kind");
+        assert_eq!(EventError::HistogramLeNotAscending.code(), "histogram_le_not_ascending");
+    }
+
+    #[test]
+    fn event_maps_to_evidence_contract() {
+        let rec = event_to_evidence(&ok_event(), "res_local", "system-monitor", 7).unwrap();
+        assert_eq!(rec.kind, "sched.runqlat");
+        assert_eq!(rec.unit.as_deref(), Some("nanoseconds"));
+        assert_eq!(rec.quality, Quality::Valid);
+        assert_eq!(rec.observed_at, "2026-12-12T00:00:00Z");
+        assert_eq!(rec.value, Some(json!(1234)));
+    }
+
+    #[test]
+    fn histogram_buckets_must_ascend() {
+        let h = json!({"buckets": [{"le": 10, "count": 1}, {"le": 5, "count": 2}]});
+        assert_eq!(validate_histogram(&h), Err(EventError::HistogramLeNotAscending));
+    }
+
+    #[test]
+    fn histogram_counts_must_not_decrease() {
+        let h = json!({"buckets": [{"le": 10, "count": 5}, {"le": 20, "count": 2}]});
+        assert_eq!(validate_histogram(&h), Err(EventError::HistogramCountDecreasing));
+    }
+
+    #[test]
+    fn histogram_summary_quantiles() {
+        let h = json!({"buckets": [
+            {"le": 10, "count": 5},
+            {"le": 20, "count": 10},
+            {"le": 100, "count": 10}
+        ]});
+        let s = histogram_summary(&h).unwrap();
+        assert_eq!(s.buckets, 3);
+        assert_eq!(s.total_count, 10);
+        // 分位数取「累计计数首次达到目标」的桶上界：第 5 个样本落在 le=10，
+        // 第 10 个样本落在 le=20（le=100 的 count 与前一桶相同，说明没有样本超过 20）。
+        assert_eq!(s.p50, 10.0);
+        assert_eq!(s.p99, 20.0);
+    }
+}

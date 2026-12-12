@@ -87,6 +87,9 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
   （采集失败、能力不支持、采样过期不会伪装成正常读数）；`resource_id` 绑定被观测资源，
   `diag_evidence_list` 按资源聚合，多主机场景不串味。详见
   `docs/superpowers/specs/2026-12-12-evidence-contract-design.md`
+- eBPF 能力按**特性位**逐项探测（`bpf_syscall` / `tracepoint` / `kprobe` /
+  `btf_core` / `ringbuf` / `perfbuf` / `fentry`），`ebpf_doctor` 同时给出
+  `capability.ebpf.*` 证据，不支持的项带原因
 - Qoder skill 见 `skills/system-monitor/SKILL.md`；运行 `scripts/install-skill.sh` 同步到 `~/.qoder-cn/skills/` 后可直接触发
 
 ## 指标导出（/metrics）
@@ -101,6 +104,20 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
 Prometheus **不输出该序列**（改由 `system_monitor_metric_available{metric="temperature_celsius"}`
 标 `0`），JSON 输出 `null` 并列入 `unsupported` 数组——**不把「采不到」报成 0**，
 消费方可以据此区分「没有这个能力」与「读数为 0」。
+
+## 探针与 eBPF 契约（与 manage-agent 对齐）
+
+- **能力口径**：eBPF 能力按特性位逐项探测，不再用「内核 ≥ 5.8」整体放行或整体拒绝；
+  必需特性（`bpf(2)` / `tracepoint` / `kprobe`）全绿才算可用，不可用项一律
+  `quality=unsupported` + 原因。
+- **事件契约**：BPF 事件线格式 `bpf-event/v1`，共享 kind 命名表
+  `sched.runqlat` / `blockio.latency` / `net.tcp_retrans` / `memory.oom`；
+  机器可读契约见 `docs/superpowers/specs/2026-12-12-bpf-event-schema.json`。
+- **跨语言一致性**：黄金向量 `2026-12-12-bpf-event-vectors.json` 由 Rust
+  （`crates/monitor-core/tests/bpf_schema_vectors.rs`）与 Go
+  （`interop/bpf-schema-go/`，CI job `interop-go`）同跑，错误码一致才算契约没漂移。
+- **探针所有权**：同机部署 manage-agent 与 system-monitor 时的所有权、互斥租约与
+  资源预算见 `docs/probe-ownership.md`。
 
 ## CI 产物（GitHub Actions）
 
@@ -152,6 +169,7 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$(find "$(rustc --print sysroot)"
 ```bash
 cargo test                                    # 桌面版（含 GUI 模块）
 cargo test --no-default-features --bin system-monitor   # 纯 TUI 版
+cd interop/bpf-schema-go && go test ./...      # BPF 事件契约跨语言一致性（#43）
 ```
 
 ## 设计文档
@@ -162,6 +180,9 @@ cargo test --no-default-features --bin system-monitor   # 纯 TUI 版
 - `2026-11-11-cpu-manager-v2-design.md` — 内存监控与历史曲线
 - `2026-11-11-cpu-manager-v3-design.md` — 能效 / 供电与平台档案
 - `2026-11-12-scheduler-center-design.md` — v4 调度中心、探针与远程主机
+- `2026-12-12-evidence-contract-design.md` — 证据契约（#39）
+- `2026-12-12-contract-alignment-design.md` — 契约对齐与指标面不变量
+- `2026-12-12-probe-contract-alignment-design.md` — 探针契约对齐（#43）
 
 ## 许可证与安全
 
