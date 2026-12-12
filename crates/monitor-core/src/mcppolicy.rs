@@ -109,7 +109,7 @@ fn base_risk(tool: &str) -> RiskLevel {
     match tool {
         // L0 纯读取
         "hosts_list" | "system_overview" | "system_load" | "process_list" | "network_connections"
-        | "filesystems" | "process_details" | "host_capabilities" => RiskLevel::L0,
+        | "filesystems" | "process_details" | "host_capabilities" | "container_list" => RiskLevel::L0,
         // L1 诊断（只读连接 / 探针元数据 / 分组枚举）
         "host_use" | "probe_status" | "probe_search" | "probe_poll" | "scheduler_status"
         | "scheduler_groups" | "psi_status" => RiskLevel::L1,
@@ -147,6 +147,7 @@ pub fn catalog() -> &'static [(&'static str, RiskLevel)] {
         ("host_capabilities", RiskLevel::L0),
         ("network_connections", RiskLevel::L0),
         ("filesystems", RiskLevel::L0),
+        ("container_list", RiskLevel::L0),
         // L1 诊断/会话簿记
         ("host_use", RiskLevel::L1),
         ("scheduler_groups", RiskLevel::L1),

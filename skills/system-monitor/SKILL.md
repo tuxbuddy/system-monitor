@@ -80,6 +80,15 @@ system-monitor mcp --mcp-policy=trusted    # 全放行（仅限受控环境）
 | `probe_poll` | 读取命中计数与最近调用 | `host?`（省略沿用活动探针主机） |
 | `probe_detach` | 卸载探针 | `host?`（省略沿用活动探针主机） |
 
+### 容器与 Pod（L0）
+
+| 工具 | 作用 | 关键参数 |
+| --- | --- | --- |
+| `container_list` | 本机容器（cgroup v2 解析）：运行时、容器 id/名、K8s Pod UID 与 QoS、CPU/内存/PIDs/IO 占用与配额、命名空间隔离、启动时间 | — |
+
+> 仅本机；远端容器观测待控制面按 `resource_id` 提供。镜像 / 容器名 / K8s 命名空间
+> 需运行时元数据，拿不到时按证据契约标 `unsupported` + 原因。
+
 ### 诊断会话（L1 簿记，执行由命令风险决定）
 
 | 工具 | 作用 | 关键参数 |
@@ -128,6 +137,9 @@ system-monitor mcp --mcp-policy=trusted    # 全放行（仅限受控环境）
   多主机排查时务必带上 `host`，否则证据无法归因。
 - `kind` 用点号命名空间（`cpu.throttling` / `psi.cpu.some` / `memory.pressure` / `capability.psi` / `probe.hits`）。
 - eBPF 能力按**特性位**产出 `capability.ebpf.<特性>` 证据（可用=valid，不可用=unsupported+原因）；
+- 容器观测产出 `container.*` 证据（`container.identity.*` / `container.cpu.usage` /
+  `container.memory.usage` / `container.limits.*` / `container.namespace.*` 等），
+  绑定容器级 `resource_id`（如 `res_docker_6ee6e90999ad`）；
   内核观测事件使用共享 kind（`sched.runqlat` / `blockio.latency` / `net.tcp_retrans` / `memory.oom`），
   与 manage-agent 的 ebpf-sensor 同一份契约（`bpf-event/v1`），详见 `docs/probe-ownership.md`。
 - 方案通过 `diag_submit_plan` 的 `evidence_ids` 绑定证据（省略则默认引用全部），

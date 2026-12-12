@@ -11,7 +11,7 @@
 - **网络**：上下行吞吐趋势、连接统计与可过滤的连接列表。
 - **探针**：基于 tracefs 的函数 / syscall kprobe / uprobe 挂载计数；本机与 SSH 远端均可用（远端需安装同一 helper），特权操作由 root helper 经 unix socket 代执行，GUI 本身不提权。
 - **TUI**：`--tui` 终端界面，无桌面也能用；CPU / 每核 / 内存 / Swap / 温度 / 功耗 / GPU / 进程表，`H` 切换本地与 SSH 主机，支持结束进程、信号与暂停恢复。
-- **MCP 服务**：`system-monitor mcp` 以 stdio MCP 暴露 32 个工具（概览、负载、进程与详情、调度、网络、文件系统、PSI、能力探测、探针、诊断会话、策略），并提供 3 个诊断工作流 prompt，供 AI 客户端直接调用。
+- **MCP 服务**：`system-monitor mcp` 以 stdio MCP 暴露 33 个工具（概览、负载、进程与详情、调度、网络、文件系统、PSI、能力探测、探针、容器与 Pod、诊断会话、策略），并提供 3 个诊断工作流 prompt，供 AI 客户端直接调用。
 - **远程**：SSH 采集其它主机（远端零安装，需已配置免密登录），支持多主机汇总；监控、性能、网络、调度与结束进程均作用于所选主机。
 - **平台档案**：内置 raspberry-pi / debian / ubuntu / kylin / uos / deepin / openEuler 等档案，可用 `~/.config/system-monitor/platform.conf` 覆盖。
 
@@ -65,6 +65,7 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
 - cgroup 调度：`scheduler_groups`、`scheduler_status`、`scheduler_set_limit`、
   `scheduler_group_action`
 - 网络与磁盘：`network_connections`、`filesystems`
+- 容器与 Pod：`container_list`（本机 cgroup v2 解析：运行时 / 容器 id / Pod UID / 资源占用 / 命名空间隔离）
 - 探针（本机 / 远端）：`probe_status`、`probe_search`、`probe_attach`、`probe_poll`、`probe_detach`（均支持 `host`）
 - 诊断会话：`diag_start`、`diag_add_evidence`、`diag_submit_plan`、`diag_approve`、
   `diag_execute`、`diag_verify`、`diag_status`、`diag_evidence_list`、`diag_abort`
@@ -104,6 +105,23 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
 Prometheus **不输出该序列**（改由 `system_monitor_metric_available{metric="temperature_celsius"}`
 标 `0`），JSON 输出 `null` 并列入 `unsupported` 数组——**不把「采不到」报成 0**，
 消费方可以据此区分「没有这个能力」与「读数为 0」。
+
+## 容器 / Pod 观测
+
+`container_list` 从本机 cgroup v2 解析容器，不依赖运行时 SDK：
+
+- **身份**：运行时（docker / containerd / crio / podman）、容器 id 与名字、
+  Kubernetes Pod UID 与 QoS；
+- **资源**：CPU 时间、内存、PIDs、IO 字节，以及 CPU / 内存 / PIDs 配额；
+- **命名空间**：mnt / pid / net / uts / ipc / cgroup / user 的 inode 与是否与宿主共享；
+- **启动时间**：由容器内最早进程的 starttime 推算；
+- **证据**：按 Evidence Contract 产出 `container.*` 证据，容器级
+  `resource_id`（如 `res_docker_6ee6e90999ad`）便于按容器归因。
+
+**能力不支持时的行为**：镜像、容器名、K8s 命名空间需要运行时元数据（docker inspect /
+CRI），本仓拿不到 ⇒ 标 `quality=unsupported` + 原因，**不返回占位值**；
+容器处于 cgroup 命名空间内时看不到宿主其它容器，会显式说明原因，而不是回答
+「没有容器」。详见 `docs/superpowers/specs/2026-12-12-container-observation-design.md`。
 
 ## 探针与 eBPF 契约（与 manage-agent 对齐）
 
@@ -183,6 +201,7 @@ cd interop/bpf-schema-go && go test ./...      # BPF 事件契约跨语言一致
 - `2026-12-12-evidence-contract-design.md` — 证据契约（#39）
 - `2026-12-12-contract-alignment-design.md` — 契约对齐与指标面不变量
 - `2026-12-12-probe-contract-alignment-design.md` — 探针契约对齐（#43）
+- `2026-12-12-container-observation-design.md` — 容器 / Pod 关联观测（#42）
 
 ## 许可证与安全
 

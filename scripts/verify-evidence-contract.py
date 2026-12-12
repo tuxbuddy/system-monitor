@@ -10,7 +10,9 @@
   4. 证据按 resource_id 聚合，多主机不串味；
   5. 方案可绑定 evidence_id，未知编号被拒；
   6. eBPF 能力按特性位探测并产出 capability.ebpf.* 证据（#43）；
-  7. 内核观测 kind（sched.runqlat 等）符合证据契约（#43）。
+  7. 内核观测 kind（sched.runqlat 等）符合证据契约（#43）；
+  8. 容器 / Pod 观测符合证据契约；看不到容器时必须说明原因（#42）。
+     设 SM_EXPECT_CONTAINERS=1 可要求必须看到容器（宿主 cgroup 视图下运行）。
 """
 
 import json
@@ -128,6 +130,28 @@ def main():
         check("共享事件 kind 表齐备",
               {"sched.runqlat", "blockio.latency", "net.tcp_retrans", "memory.oom"} <= kinds,
               str(sorted(kinds)))
+
+        # 容器 / Pod 观测（#42）：形状 + 证据契约 + 命名空间视图的诚实说明
+        cont, _ = rpc(proc, 30, "container_list", {})
+        cts = cont.get("containers")
+        check("container_list 返回容器数组", isinstance(cts, list), str(cont)[:160])
+        cev2 = cont.get("evidence", [])
+        check("container_list 返回证据数组", isinstance(cev2, list), str(cont)[:160])
+        if cts:
+            check("容器证据 kind 为 container.*",
+                  all(str(e.get("kind", "")).startswith("container.") for e in cev2), str(cev2)[:200])
+            check("容器证据绑定容器级 resource_id",
+                  all(str(e.get("resource_id", "")).startswith("res_") for e in cev2), str(cev2)[:200])
+            no_reason3 = [e for e in cev2
+                          if e.get("quality") == "unsupported" and not str(e.get("reason") or "").strip()]
+            check("拿不到的容器字段必须带原因", not no_reason3, str(no_reason3)[:200])
+            check("非 valid 的容器证据不带读数",
+                  all(e.get("value") is None for e in cev2 if e.get("quality") != "valid"), str(cev2)[:200])
+            check("容器带 cgroup 路径", all(str(c.get("cgroup_path") or "") for c in cts), str(cts)[:200])
+        else:
+            check("看不到容器时必须说明原因", bool(str(cont.get("note") or "").strip()), str(cont)[:200])
+            if os.environ.get("SM_EXPECT_CONTAINERS") == "1":
+                check("宿主视图下应能看到容器", False, "SM_EXPECT_CONTAINERS=1 但容器数为 0")
 
         # 内核观测 kind 进入证据契约（#43）
         for i, (kind, unit, value) in enumerate([

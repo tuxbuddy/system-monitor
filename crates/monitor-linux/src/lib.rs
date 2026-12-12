@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod caps;
 pub mod cgroup;
+pub mod container;
 pub mod ebpf;
 pub mod pi;
 pub mod platform;
