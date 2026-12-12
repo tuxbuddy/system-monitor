@@ -70,6 +70,19 @@ jobs:
       - name: 测试（纯 TUI，workspace）
         run: cargo test --workspace --no-default-features
 
+  # 跨语言一致性（#43）：Go 参考实现跑同一份 BPF 事件黄金向量，
+  # 与 Rust 侧（crates/monitor-core/tests/bpf_schema_vectors.rs）判定一致才算契约没漂移。
+  interop-go:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: Go 参考实现一致性测试
+        working-directory: interop/bpf-schema-go
+        run: go test ./...
+
   # 发行版测试矩阵（#23）：每个容器跑纯 TUI 测试（无 GUI 系统库依赖），
   # 覆盖 libc/内核差异面。特权 helper 与 cgroup/PSI 场景需 VM,在 docs 记录为未验证项。
   distro-matrix:
