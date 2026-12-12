@@ -10,8 +10,9 @@
 use std::path::{Path, PathBuf};
 
 use rcgen::{
-    BasicConstraints, CertificateParams, CertificateRevocationListParams, DnType, ExtendedKeyUsagePurpose,
-    IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams, SerialNumber,
+    BasicConstraints, CertifiedIssuer, CertificateParams, CertificateRevocationListParams, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams,
+    SerialNumber,
 };
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
@@ -47,7 +48,8 @@ pub fn generate(dir: &Path, revoke_control: bool) -> Result<Pki, String> {
         KeyUsagePurpose::DigitalSignature,
     ];
     let ca_key = KeyPair::generate().map_err(e)?;
-    let ca_cert = ca_params.self_signed(&ca_key).map_err(e)?;
+    // rcgen 0.14：CertifiedIssuer 同时持有 CA 证书与签发身份（证书 + 密钥）
+    let ca_cert = CertifiedIssuer::self_signed(ca_params, ca_key).map_err(e)?;
 
     // ---- Agent（服务端：接受控制端连接；同时可作为客户端）----
     let agent_key = KeyPair::generate().map_err(e)?;
@@ -56,7 +58,7 @@ pub fn generate(dir: &Path, revoke_control: bool) -> Result<Pki, String> {
     agent_params.serial_number = Some(SerialNumber::from(1u64));
     agent_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     agent_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
-    let agent_cert = agent_params.signed_by(&agent_key, &ca_cert, &ca_key).map_err(e)?;
+    let agent_cert = agent_params.signed_by(&agent_key, &ca_cert).map_err(e)?;
 
     // ---- 控制端（客户端）----
     let control_key = KeyPair::generate().map_err(e)?;
@@ -65,7 +67,7 @@ pub fn generate(dir: &Path, revoke_control: bool) -> Result<Pki, String> {
     control_params.serial_number = Some(SerialNumber::from(2u64));
     control_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     control_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth, ExtendedKeyUsagePurpose::ServerAuth];
-    let control_cert = control_params.signed_by(&control_key, &ca_cert, &ca_key).map_err(e)?;
+    let control_cert = control_params.signed_by(&control_key, &ca_cert).map_err(e)?;
 
     // ---- 落盘 ----
     let ca_cert_path = dir.join("ca.crt");
@@ -102,7 +104,7 @@ pub fn generate(dir: &Path, revoke_control: bool) -> Result<Pki, String> {
         revoked_certs,
         key_identifier_method: KeyIdMethod::Sha256,
     }
-    .signed_by(&ca_cert, &ca_key)
+    .signed_by(&ca_cert)
     .map_err(e)?;
     w(&crl_path, crl.pem().map_err(e)?)?;
 
