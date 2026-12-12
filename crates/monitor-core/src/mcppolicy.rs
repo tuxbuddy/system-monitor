@@ -118,7 +118,8 @@ fn base_risk(tool: &str) -> RiskLevel {
         // L3 / 参数敏感
         "process_signal" | "scheduler_group_action" => RiskLevel::L2, // 具体看 risk_of
         // 诊断会话簿记工具(真正的动作执行经 dispatcher 单独裁决)
-        "ebpf_doctor" | "diag_start" | "diag_add_evidence" | "diag_submit_plan" | "diag_approve" | "diag_status" => RiskLevel::L1,
+        "ebpf_doctor" | "diag_start" | "diag_add_evidence" | "diag_submit_plan" | "diag_approve" | "diag_status"
+        | "diag_evidence_list" => RiskLevel::L1,
         // diag_execute 的实际风险由其 plan 命令决定(经 dispatcher 裁决);簿记层 L1
         "diag_execute" => RiskLevel::L1,
         "diag_verify" => RiskLevel::L1,
@@ -162,6 +163,7 @@ pub fn catalog() -> &'static [(&'static str, RiskLevel)] {
         ("diag_execute", RiskLevel::L1),
         ("diag_verify", RiskLevel::L1),
         ("diag_status", RiskLevel::L1),
+        ("diag_evidence_list", RiskLevel::L1),
         ("diag_abort", RiskLevel::L1),
         // L2 可恢复控制
         ("process_nice", RiskLevel::L2),

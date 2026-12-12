@@ -1,0 +1,5 @@
+# 构建上下文只保留源码：target/ 与 .git/ 不进镜像构建
+target/
+.git/
+.verify/
+*.log

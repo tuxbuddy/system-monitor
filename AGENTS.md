@@ -23,6 +23,12 @@ cargo audit                                         # 改依赖后
 - 仓库没有固定 rustfmt 配置/版本；若本机无 `cargo fmt`，按现有风格手工对齐，不要引入大规模格式 diff。
 - CI 在 Ubuntu 24.04 跑 clippy + 测试，另在 Ubuntu 22.04 / Debian 12 / Fedora 41 / Arch 容器里跑纯 TUI 测试；跨发行版差异优先用能力探测而不是硬编码路径。
 - 性能基准：`cargo bench --no-default-features -p system-monitor --bench parse`（CI 仅存档结果，不设阈值门禁）。
+- 本机容器验证（与 CI 同为 Linux 环境）：
+  ```bash
+  scripts/verify-container.sh              # 构建 + 全量单测 + 两档 clippy
+  scripts/verify-evidence-contract.py     # MCP stdio 端到端（证据契约 #39）
+  scripts/verify-mtls-containers.sh       # 双容器真实 mTLS（agent serve + control connect，#38）
+  ```
 
 ## 目录与依赖方向
 
@@ -31,8 +37,9 @@ apps/monitor            system-monitor 二进制入口（TUI/GUI/MCP/mcp-approve
   └─ crates/monitor-app     应用服务层 + 前端（MCP、TUI、GUI）
        ├─ crates/monitor-remote   SSH 采集与远端动作
        └─ crates/monitor-linux    本地 /proc、cgroup、探针、平台能力
-            └─ crates/monitor-core  纯逻辑：策略、PSI 解析、SSH 目标校验、文件原子写
-crates/monitor-agent     受管 Agent PoC（独立；单机主程序不得依赖它）
+            └─ crates/monitor-core  纯逻辑：策略、PSI 解析、SSH 目标校验、文件原子写、证据契约
+crates/monitor-agent     受管 Agent（独立；单机主程序不得依赖它）
+                        #38 起含真实 mTLS 传输（rustls）：仅此一处允许引入 TLS 依赖
 ```
 
 - 新增跨层能力先判断属于哪层；纯函数解析放 `monitor-core` 或对应 crate 的纯模块，便于单测。

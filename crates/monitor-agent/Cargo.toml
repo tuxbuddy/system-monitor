@@ -3,8 +3,21 @@ name = "monitor-agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "受管 Agent PoC：类型化任务、本地策略门、心跳与离线队列、吊销注册表（#29）"
+description = "受管 Agent：类型化任务、本地策略门、心跳与离线队列、吊销注册表与真实 mTLS 传输"
 
 [dependencies]
 monitor-core = { path = "../monitor-core" }
 serde_json = { workspace = true }
+# mTLS 传输（#38）：纯 Rust TLS 栈，不依赖系统 OpenSSL
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2"
+# CRL / 证书字段解析（吊销即时生效需要证书序列号）
+x509-parser = { version = "0.16", default-features = false }
+sha2 = "0.10"
+# CLI 的受限控制动作（nice 调整）需要 setpriority
+libc = { workspace = true }
+
+[dev-dependencies]
+# 仅测试与本地 PKI 生成使用（examples/gen-pki.rs 与 tests/），不进生产二进制
+rcgen = "0.13"
+time = "0.3"

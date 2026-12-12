@@ -11,7 +11,7 @@
 - **网络**：上下行吞吐趋势、连接统计与可过滤的连接列表。
 - **探针**：基于 tracefs 的函数 / syscall kprobe / uprobe 挂载计数；本机与 SSH 远端均可用（远端需安装同一 helper），特权操作由 root helper 经 unix socket 代执行，GUI 本身不提权。
 - **TUI**：`--tui` 终端界面，无桌面也能用；CPU / 每核 / 内存 / Swap / 温度 / 功耗 / GPU / 进程表，`H` 切换本地与 SSH 主机，支持结束进程、信号与暂停恢复。
-- **MCP 服务**：`system-monitor mcp` 以 stdio MCP 暴露 31 个工具（概览、负载、进程与详情、调度、网络、文件系统、PSI、能力探测、探针、诊断会话、策略），并提供 3 个诊断工作流 prompt，供 AI 客户端直接调用。
+- **MCP 服务**：`system-monitor mcp` 以 stdio MCP 暴露 32 个工具（概览、负载、进程与详情、调度、网络、文件系统、PSI、能力探测、探针、诊断会话、策略），并提供 3 个诊断工作流 prompt，供 AI 客户端直接调用。
 - **远程**：SSH 采集其它主机（远端零安装，需已配置免密登录），支持多主机汇总；监控、性能、网络、调度与结束进程均作用于所选主机。
 - **平台档案**：内置 raspberry-pi / debian / ubuntu / kylin / uos / deepin / openEuler 等档案，可用 `~/.config/system-monitor/platform.conf` 覆盖。
 
@@ -67,7 +67,7 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
 - 网络与磁盘：`network_connections`、`filesystems`
 - 探针（本机 / 远端）：`probe_status`、`probe_search`、`probe_attach`、`probe_poll`、`probe_detach`（均支持 `host`）
 - 诊断会话：`diag_start`、`diag_add_evidence`、`diag_submit_plan`、`diag_approve`、
-  `diag_execute`、`diag_verify`、`diag_status`、`diag_abort`
+  `diag_execute`、`diag_verify`、`diag_status`、`diag_evidence_list`、`diag_abort`
 - 策略：`policy_status`
 
 客户端能力：
@@ -81,6 +81,12 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
 - 探针工具默认作用于本机；用 `host` 可指向已安装 probe-helper 的远端主机，本机/远端都需要 root helper 服务
 - 远端调度要求目标机存在可写的用户 cgroup 委派根
 - 诊断会话持久化在 `~/.local/share/system-monitor/diag/`，MCP 重启后可继续
+- 诊断证据按 **Evidence Contract** 结构化（`evidence_id` / `resource_id` / `kind` /
+  `observed_at` / `value` / `unit` / `window` / `quality` / `reason` / `artifact_ref`）：
+  `quality` 取 `valid` / `stale` / `unsupported` / `error`，非 `valid` 必须给 `reason`
+  （采集失败、能力不支持、采样过期不会伪装成正常读数）；`resource_id` 绑定被观测资源，
+  `diag_evidence_list` 按资源聚合，多主机场景不串味。详见
+  `docs/superpowers/specs/2026-12-12-evidence-contract-design.md`
 - Qoder skill 见 `skills/system-monitor/SKILL.md`；运行 `scripts/install-skill.sh` 同步到 `~/.qoder-cn/skills/` 后可直接触发
 
 ## CI 产物（GitHub Actions）

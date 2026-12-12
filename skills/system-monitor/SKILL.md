@@ -85,12 +85,13 @@ system-monitor mcp --mcp-policy=trusted    # 全放行（仅限受控环境）
 | 工具 | 作用 | 关键参数 |
 | --- | --- | --- |
 | `diag_start` | 新建会话，返回 `session` 与 `next_action` | — |
-| `diag_add_evidence` | 追加证据（事实/推断/置信度） | `session`、`fact`、`source?`、`hypothesis?`、`confidence?` |
-| `diag_submit_plan` | 提交方案（**需先有证据**），返回 `plan_hash` 与 `warnings` | `session`、`description`、`command`、`rollback?`、`verify_metric?` |
+| `diag_add_evidence` | 追加证据（事实/推断/置信度），按 Evidence Contract 结构化 | `session`、`fact`、`source?`、`hypothesis?`、`confidence?`、`kind?`、`value?`、`unit?`、`window?`、`quality?`、`reason?`、`resource_id?`、`host?`、`artifact_ref?` |
+| `diag_submit_plan` | 提交方案（**需先有证据**），返回 `plan_hash`、`evidence_ids` 与 `warnings` | `session`、`description`、`command`、`rollback?`、`verify_metric?`、`evidence_ids?` |
 | `diag_approve` | 审批方案；L3 需 `approval_token` | `session`、`plan_hash`、`approval_token?` |
 | `diag_execute` | 经统一 dispatcher 执行已审批方案 | `session`、`plan_hash` |
 | `diag_verify` | 复采验证并归档，返回报告与 `report_path` | `session`、`note?` |
 | `diag_status` | 查看会话；省略 `session` 时列出最近会话摘要 | `session?`、`limit?` |
+| `diag_evidence_list` | 按契约列出证据并按 `resource_id` 聚合（多主机不串味） | `session?`、`resource_id?`、`limit?` |
 | `diag_abort` | 中止会话 | `session` |
 
 ### 策略
@@ -100,6 +101,34 @@ system-monitor mcp --mcp-policy=trusted    # 全放行（仅限受控环境）
 | `policy_status` | 当前模式、完整风险目录、参数敏感升级规则、审批与审计位置 |
 
 工具返回同时包含 `text` 与 `structuredContent`；错误为结构化 JSON（`error` / `tool` / `message` / `hint` 等字段），客户端应读 `structuredContent` 或解析 `text`。
+
+### 证据契约（Evidence Contract）
+
+诊断证据是结构化对象，字段固定：
+
+```json
+{
+  "evidence_id": "ev_001",
+  "resource_id": "res_root_pi_01",
+  "source": "system-monitor",
+  "kind": "cpu.throttling",
+  "observed_at": "2026-12-12T00:00:00Z",
+  "value": 35.2,
+  "unit": "percent",
+  "window": "5m",
+  "quality": "valid",
+  "reason": null,
+  "artifact_ref": null
+}
+```
+
+- `quality` ∈ `valid` / `stale` / `unsupported` / `error`：`valid` 必须带 `value`；
+  其余必须带 `reason`（说明为什么不是正常值）。**不支持 ≠ 正常**，不要把 `unsupported` 当成 0。
+- `resource_id` 绑定被观测资源：省略时由 `host` 推导（`local` → `res_local`），
+  多主机排查时务必带上 `host`，否则证据无法归因。
+- `kind` 用点号命名空间（`cpu.throttling` / `psi.cpu.some` / `memory.pressure`）。
+- 方案通过 `diag_submit_plan` 的 `evidence_ids` 绑定证据（省略则默认引用全部），
+  诊断结论因此能追溯到具体 `evidence_id`。
 
 ## 预置工作流（MCP prompts）
 
