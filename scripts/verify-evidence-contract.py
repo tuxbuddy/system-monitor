@@ -95,6 +95,20 @@ def main():
         check("远端资源单独归因", any(x.get("resource_id") == "res_root_pi_01" for x in by), json.dumps(by, ensure_ascii=False))
         check("本机资源单独归因", any(x.get("resource_id") == "res_local" for x in by), json.dumps(by, ensure_ascii=False))
 
+        # 能力面同样按契约产出证据（不支持的能力必须带原因）
+        caps, _ = rpc(proc, 9, "host_capabilities", {})
+        cev = caps.get("evidence", [])
+        check("host_capabilities 产出契约证据", len(cev) > 0, str(caps)[:160])
+        check("能力证据 quality 合法",
+              all(e.get("quality") in ("valid", "unsupported") for e in cev), str(cev)[:160])
+        no_reason = [e for e in cev
+                     if e.get("quality") == "unsupported" and not str(e.get("reason") or "").strip()]
+        check("不支持的能力必须带原因", not no_reason, str(no_reason)[:160])
+        check("能力证据绑定 resource_id",
+              all(str(e.get("resource_id", "")).startswith("res_") for e in cev), str(cev)[:160])
+        check("能力证据 kind 为 capability.*",
+              all(str(e.get("kind", "")).startswith("capability.") for e in cev), str(cev)[:160])
+
         plan, _ = rpc(proc, 7, "diag_submit_plan", {
             "session": sid["session"], "description": "限流 media",
             "command": {"kind": "cg_set", "group": "media", "pct": 50},

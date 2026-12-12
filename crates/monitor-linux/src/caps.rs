@@ -8,6 +8,7 @@
 //! 远端主机经一次性脚本批量采集同构数据（见 [`capabilities_script`]），
 //! 解析共用 [`HostCapabilities::parse_report`]。
 
+use monitor_core::evidence::{self, EvidenceRecord, Quality};
 use serde_json::{json, Value};
 
 /// 单项能力：是否可用 + 人可读原因（不可用时给修复建议）。
@@ -16,6 +17,35 @@ pub struct CapItem {
     pub name: &'static str,
     pub ok: bool,
     pub detail: String,
+}
+
+impl CapItem {
+    /// 能力项 → 证据契约记录：`kind = capability.<name>`。
+    ///
+    /// 可用 → `quality=valid`（`value` = 人可读详情）；不可用 → `quality=unsupported`
+    /// 且 `reason` 说明为什么不可用（下游 AI 必须看到原因，不能当成「正常」）。
+    pub fn to_evidence(&self, resource_id: &str, source: &str, seq: u64) -> EvidenceRecord {
+        let mut rec = EvidenceRecord::new(
+            &evidence::evidence_id(seq),
+            resource_id,
+            source,
+            &format!("capability.{}", self.name),
+        );
+        let detail = self.detail.trim();
+        if self.ok {
+            rec.value = Some(json!(if detail.is_empty() { "ok" } else { detail }));
+            rec.unit = Some("text".to_string());
+            rec.quality = Quality::Valid;
+        } else {
+            rec.quality = Quality::Unsupported;
+            rec.reason = Some(if detail.is_empty() {
+                format!("能力 {} 不可用", self.name)
+            } else {
+                detail.to_string()
+            });
+        }
+        rec
+    }
 }
 
 /// 主机能力报告。`items` 的键集合固定，序列化稳定。
@@ -35,6 +65,18 @@ impl HostCapabilities {
     #[allow(dead_code)]
     pub fn supports(&self, name: &str) -> bool {
         self.get(name).is_some_and(|i| i.ok)
+    }
+
+    /// 能力矩阵 → 证据契约记录（顺序与 `items` 一致，编号 `ev_001` 起）。
+    ///
+    /// 这是「不伪造能力」不变量在证据契约里的表达：不可用的能力写成
+    /// `quality=unsupported` + 原因，而不是留空或报 0。
+    pub fn evidence(&self, resource_id: &str, source: &str) -> Vec<EvidenceRecord> {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| it.to_evidence(resource_id, source, i as u64 + 1))
+            .collect()
     }
 
     /// JSON 报告（MCP host_capabilities 工具）。
@@ -305,5 +347,34 @@ mod tests {
             }
         }
         assert!(found >= CAP_NAMES.len(), "脚本应覆盖全部 {}/{} 个键", found, CAP_NAMES.len());
+    }
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn capability_items_map_to_evidence_contract() {
+        let caps = HostCapabilities {
+            items: vec![
+                CapItem { name: "psi", ok: true, detail: "avg10 可读".into() },
+                CapItem { name: "btf", ok: false, detail: "内核未提供 /sys/kernel/btf/vmlinux".into() },
+            ],
+        };
+        let ev = caps.evidence("res_local", "system-monitor");
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[0].kind, "capability.psi");
+        assert_eq!(ev[0].quality, Quality::Valid);
+        assert_eq!(ev[0].value.as_ref().unwrap(), &json!("avg10 可读"));
+        assert!(ev[0].validate().is_ok(), "{:?}", ev[0].validate());
+        assert_eq!(ev[1].kind, "capability.btf");
+        assert_eq!(ev[1].quality, Quality::Unsupported);
+        assert!(ev[1].value.is_none(), "不支持的能力不应带读数");
+        assert!(ev[1].reason.as_ref().unwrap().contains("vmlinux"));
+        assert!(ev[1].validate().is_ok(), "{:?}", ev[1].validate());
+        assert_eq!(ev[0].resource_id, "res_local");
+        assert_eq!(ev[0].evidence_id, "ev_001");
     }
 }

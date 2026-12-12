@@ -2,6 +2,9 @@
 
 > 版本：2026-12-12 ｜ 对应 issue：#39 feat(evidence): 诊断输出结构化 Evidence，对齐 Evidence Contract
 > 状态：已实现（monitor-core `evidence` 模块 + 诊断会话接入 + MCP 工具面）
+>
+> 后续增量（能力面/探针面纳入契约、AI 工作流对齐、Agent 幂等键）见
+> `2026-12-12-contract-alignment-design.md`。
 
 ## 背景
 
