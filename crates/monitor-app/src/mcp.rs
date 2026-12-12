@@ -544,6 +544,34 @@ impl Server {
                 v["evidence"] = evidence_json(&cap.to_evidence(&resource_id_for(None), "system-monitor"));
                 Ok(v)
             }
+            "container_list" => {
+                // 容器 / Pod 关联观测（#42）：本机 cgroup v2 解析，远端待控制面下发
+                if self.target(args)?.is_some() {
+                    return Err("container_list 目前仅支持本机：远端容器观测待控制面按 resource_id 提供".to_string());
+                }
+                let containers = monitor_linux::container::detect();
+                let mut seq = 1u64;
+                let mut evs = Vec::new();
+                for c in &containers {
+                    evs.extend(c.evidence(&mut seq, "system-monitor"));
+                }
+                let note = if containers.is_empty() {
+                    if monitor_linux::container::in_cgroup_namespace() {
+                        "当前处于 cgroup 命名空间内：看不到宿主其它容器（需宿主视图或由控制面下发容器清单）"
+                    } else {
+                        "未发现容器 cgroup 目录：该节点可能没有容器，或未启用 cgroup v2"
+                    }
+                } else {
+                    ""
+                };
+                Ok(json!({
+                    "host": "local",
+                    "count": containers.len(),
+                    "containers": containers.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+                    "evidence": evidence_json(&evs),
+                    "note": note,
+                }))
+            }
             // ---- 诊断会话（#25）----
             "diag_start" => {
                 let mut store = self.diag_store.lock().map_err(|e| e.to_string())?;
@@ -1422,6 +1450,12 @@ fn tools() -> Vec<Value> {
             &[],
         ),
         tool(
+            "container_list",
+            "列出本机容器(cgroup v2 解析):运行时、容器 id/名、Kubernetes Pod UID 与 QoS、CPU/内存/PIDs/IO 占用与配额、命名空间隔离情况、启动时间;拿不到的字段(镜像/容器名/Pod 命名空间)按证据契约标 unsupported+原因。仅本机(远端容器观测待控制面按 resource_id 提供)。",
+            json!({}),
+            &[],
+        ),
+        tool(
             "diag_start",
             "开始一次诊断会话:后续证据/方案/审批/执行/验证都引用返回的 session id。会话持久化到 ~/.local/share/system-monitor/diag，重启后可继续。",
             json!({}),
@@ -1600,7 +1634,7 @@ fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
         "hosts_list", "system_overview", "system_load", "process_list", "process_details",
         "host_capabilities", "network_connections", "filesystems", "scheduler_groups",
         "scheduler_status", "psi_status", "ebpf_doctor", "probe_status", "probe_search",
-        "probe_poll", "policy_status",
+        "probe_poll", "policy_status", "container_list",
     ];
     let read_only = READ_ONLY_TOOLS.contains(&name);
     // 这两个工具是否破坏性取决于参数（KILL/tree/delete），按保守方向提示
