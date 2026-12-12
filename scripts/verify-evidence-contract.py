@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""容器内 MCP stdio 端到端验证：证据契约（#39）。
+
+用法：verify-evidence-contract.py [system-monitor 二进制路径]
+
+检查项：
+  1. 诊断证据带齐契约字段（evidence_id/resource_id/kind/observed_at/value/unit/window/quality/reason/artifact_ref）；
+  2. quality 非 valid 且缺 reason ⇒ 工具拒绝（不伪造能力）；
+  3. unsupported 证据带原因且不带读数；
+  4. 证据按 resource_id 聚合，多主机不串味；
+  5. 方案可绑定 evidence_id，未知编号被拒。
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+BIN = sys.argv[1] if len(sys.argv) > 1 else "system-monitor"
+FAILURES = []
+
+
+def rpc(proc, rid, name, args, expect_error=False):
+    req = {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": name, "arguments": args}}
+    proc.stdin.write(json.dumps(req) + "\n")
+    proc.stdin.flush()
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise SystemExit("MCP 进程提前退出")
+        msg = json.loads(line)
+        if msg.get("id") != rid:
+            continue
+        if "error" in msg:
+            raise SystemExit(f"JSON-RPC 错误: {msg['error']}")
+        res = msg["result"]
+        raw = res["content"][0]["text"] if res.get("content") else "{}"
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = {"raw": raw}
+        if res.get("isError") and not expect_error:
+            raise SystemExit(f"工具 {name} 失败: {payload}")
+        return payload, res.get("isError", False)
+
+
+def check(name, cond, detail=""):
+    status = "PASS" if cond else "FAIL"
+    print(f"[{status}] {name}" + (f" — {detail}" if detail and not cond else ""))
+    if not cond:
+        FAILURES.append(name)
+
+
+def main():
+    home = tempfile.mkdtemp(prefix="sm-mcp-home-")
+    env = dict(os.environ, SM_HOME=home)
+    proc = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+    try:
+        sid, _ = rpc(proc, 1, "diag_start", {})
+        check("diag_start 返回会话 id", bool(sid.get("session")), str(sid))
+
+        ev, _ = rpc(proc, 2, "diag_add_evidence", {
+            "session": sid["session"], "source": "system-monitor", "fact": "cpu throttling 35.2%",
+            "kind": "cpu.throttling", "value": 35.2, "unit": "percent", "window": "5m",
+        })
+        required = ["evidence_id", "resource_id", "source", "kind", "observed_at", "value", "unit", "window", "quality", "reason", "artifact_ref"]
+        missing = [k for k in required if k not in ev.get("evidence", {})]
+        check("证据含全部契约字段", not missing, f"缺 {missing}")
+        check("evidence_id 形如 ev_001", ev.get("evidence_id", "").startswith("ev_"), str(ev.get("evidence_id")))
+        check("quality=valid", ev.get("quality") == "valid", str(ev.get("quality")))
+        check("resource_id 绑定资源", ev.get("resource_id", "").startswith("res_"), str(ev.get("resource_id")))
+        check("observed_at 为 RFC3339 UTC", str(ev.get("evidence", {}).get("observed_at", "")).endswith("Z"), str(ev.get("evidence", {}).get("observed_at")))
+
+        bad, is_err = rpc(proc, 3, "diag_add_evidence", {
+            "session": sid["session"], "fact": "PSI 读不到", "kind": "psi.cpu.some", "quality": "unsupported",
+        }, expect_error=True)
+        check("unsupported 缺 reason 被拒", is_err and "reason" in json.dumps(bad, ensure_ascii=False), json.dumps(bad, ensure_ascii=False))
+
+        uns, _ = rpc(proc, 4, "diag_add_evidence", {
+            "session": sid["session"], "fact": "PSI 读不到", "kind": "psi.cpu.some",
+            "quality": "unsupported", "reason": "内核未启用 PSI",
+        })
+        check("unsupported 带原因被接受", uns.get("quality") == "unsupported", str(uns))
+        check("unsupported 不带读数", uns.get("evidence", {}).get("value") is None, json.dumps(uns.get("evidence"), ensure_ascii=False))
+
+        # 第二台主机：证据必须归因到自己的 resource_id
+        rpc(proc, 5, "diag_add_evidence", {
+            "session": sid["session"], "fact": "远端 psi", "kind": "psi.cpu.some", "host": "root@pi-01",
+        })
+        listed, _ = rpc(proc, 6, "diag_evidence_list", {"session": sid["session"]})
+        check("证据列表 schema 正确", listed.get("schema") == "evidence-contract/v1", str(listed.get("schema")))
+        by = listed.get("by_resource", [])
+        check("按 resource_id 聚合出两个资源", len(by) == 2, json.dumps(by, ensure_ascii=False))
+        check("远端资源单独归因", any(x.get("resource_id") == "res_root_pi_01" for x in by), json.dumps(by, ensure_ascii=False))
+        check("本机资源单独归因", any(x.get("resource_id") == "res_local" for x in by), json.dumps(by, ensure_ascii=False))
+
+        plan, _ = rpc(proc, 7, "diag_submit_plan", {
+            "session": sid["session"], "description": "限流 media",
+            "command": {"kind": "cg_set", "group": "media", "pct": 50},
+            "rollback": "恢复 max", "verify_metric": "psi<20", "evidence_ids": ["ev_001"],
+        })
+        check("方案绑定 evidence_id", plan.get("evidence_ids") == ["ev_001"], json.dumps(plan.get("evidence_ids")))
+
+        bad_plan, is_err2 = rpc(proc, 8, "diag_submit_plan", {
+            "session": sid["session"], "description": "x", "command": {"kind": "nice", "pid": 7, "nice": 10},
+            "evidence_ids": ["ev_999"],
+        }, expect_error=True)
+        check("未知 evidence_id 被拒", is_err2 and "ev_999" in json.dumps(bad_plan, ensure_ascii=False), json.dumps(bad_plan, ensure_ascii=False))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    if FAILURES:
+        print(f"\n验证失败 {len(FAILURES)} 项: {FAILURES}")
+        sys.exit(1)
+    print("\n证据契约端到端验证全部通过")
+
+
+if __name__ == "__main__":
+    main()

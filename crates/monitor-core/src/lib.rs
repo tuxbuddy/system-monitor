@@ -3,6 +3,7 @@
 
 pub mod cgparse;
 pub mod config;
+pub mod evidence;
 pub mod fsutil;
 pub mod mcppolicy;
 pub mod psi;

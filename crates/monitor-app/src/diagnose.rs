@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use monitor_core::evidence::{self, EvidenceRecord, Quality};
 use monitor_core::mcppolicy::RiskLevel;
 
 /// 单条证据：fact（直接读数）或 hypothesis（推断，带置信度）。
@@ -26,6 +27,23 @@ pub struct Evidence {
     pub fact: String,
     pub hypothesis: Option<String>,
     pub confidence: Confidence,
+    // ---- 证据契约字段（#39）----
+    /// 资源标识：多主机场景下证据的归因依据。
+    pub resource_id: String,
+    /// 指标种类（`cpu.throttling` / `psi.cpu.some` …）。
+    pub kind: String,
+    /// 读数：数值或字符串。
+    pub value: Option<Value>,
+    /// 单位。
+    pub unit: Option<String>,
+    /// 统计窗口。
+    pub window: Option<String>,
+    /// 质量标记：valid / stale / unsupported / error。
+    pub quality: Quality,
+    /// 非 valid 时的原因。
+    pub reason: Option<String>,
+    /// 产物引用（截图/日志片段）。
+    pub artifact_ref: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +84,8 @@ pub struct ActionPlan {
     pub rollback: String,
     /// 预期验证指标（执行后复采核对）。
     pub verify_metric: String,
+    /// 方案引用的证据编号（结论可追溯到具体 evidence_id）。
+    pub evidence_ids: Vec<String>,
 }
 
 /// 计划内容哈希（FNV-1a；语义=同一描述+命令+风险 必须同哈希）。
@@ -174,6 +194,11 @@ impl DiagnosticSession {
         }
     }
 
+    /// 会话创建时刻（Unix 秒）：跨会话排序用。
+    pub fn created_at(&self) -> u64 {
+        self.created_at
+    }
+
     /// 会话级推荐下一步：收集阶段一旦有证据，就应该进入方案而不是继续堆证据。
     pub fn next_action(&self) -> &'static str {
         if self.phase == Phase::Collecting && !self.evidences.is_empty() {
@@ -183,19 +208,98 @@ impl DiagnosticSession {
         }
     }
 
-    /// 追加证据。
+    /// 追加证据（旧调用面）：契约字段按「未分类事实」降级填充
+    /// （value = 事实文本，kind = `misc.fact`，resource_id = `res_local`）。
+    /// 需要结构化读数的调用方请用 [`DiagnosticSession::add_evidence_record`]。
     pub fn add_evidence(&mut self, source: &str, fact: &str, hypothesis: Option<&str>, confidence: Confidence) -> &Evidence {
+        let id = self.next_id;
+        let mut record = EvidenceRecord::new(&evidence::evidence_id(id), "res_local", source, "misc.fact");
+        record.value = Some(Value::String(fact.to_string()));
+        record.observed_at = evidence::rfc3339_utc(unix_now());
+        self.add_evidence_record(record, fact, hypothesis, confidence)
+            .expect("降级路径必然通过契约校验")
+    }
+
+    /// 追加结构化证据（#39）：先过契约校验再入会话。
+    /// `evidence_id` 由会话统一分配（调用方传入的编号会被覆盖），
+    /// 保证方案引用与证据编号始终一致。
+    pub fn add_evidence_record(
+        &mut self,
+        mut record: EvidenceRecord,
+        fact: &str,
+        hypothesis: Option<&str>,
+        confidence: Confidence,
+    ) -> Result<&Evidence, String> {
+        record.evidence_id = evidence::evidence_id(self.next_id);
+        record.validate().map_err(|e| e.to_string())?;
         let ev = Evidence {
             id: self.next_id,
             ts_unix: unix_now(),
-            source: source.to_string(),
+            source: record.source.clone(),
             fact: fact.to_string(),
             hypothesis: hypothesis.map(String::from),
             confidence,
+            resource_id: record.resource_id.clone(),
+            kind: record.kind.clone(),
+            value: record.value.clone(),
+            unit: record.unit.clone(),
+            window: record.window.clone(),
+            quality: record.quality,
+            reason: record.reason.clone(),
+            artifact_ref: record.artifact_ref.clone(),
         };
         self.next_id += 1;
         self.evidences.push(ev);
-        self.evidences.last().expect("刚刚 push")
+        Ok(self.evidences.last().expect("刚刚 push"))
+    }
+
+    /// 证据的契约 JSON 视图（`evidence_id` 等契约字段齐备）。
+    pub fn evidence_contract_json(&self) -> Vec<Value> {
+        self.evidences
+            .iter()
+            .map(|e| {
+                let mut j = json!({
+                    "evidence_id": evidence::evidence_id(e.id),
+                    "resource_id": e.resource_id,
+                    "source": e.source,
+                    "kind": e.kind,
+                    "observed_at": evidence::rfc3339_utc(e.ts_unix),
+                    "value": e.value,
+                    "unit": e.unit,
+                    "window": e.window,
+                    "quality": e.quality.as_str(),
+                    "reason": e.reason,
+                    "artifact_ref": e.artifact_ref,
+                });
+                // 事实与推断分离（诊断语义），与契约字段并存不冲突
+                j["fact"] = json!(e.fact);
+                j["hypothesis"] = json!(e.hypothesis);
+                j["confidence"] = json!(e.confidence.as_str());
+                j
+            })
+            .collect()
+    }
+
+    /// 证据按资源聚合（多主机不串味）。
+    pub fn evidence_summary(&self) -> Vec<evidence::ResourceSummary> {
+        let records: Vec<EvidenceRecord> = self
+            .evidences
+            .iter()
+            .map(|e| EvidenceRecord {
+                evidence_id: evidence::evidence_id(e.id),
+                resource_id: e.resource_id.clone(),
+                source: e.source.clone(),
+                kind: e.kind.clone(),
+                observed_at: evidence::rfc3339_utc(e.ts_unix),
+                value: e.value.clone(),
+                unit: e.unit.clone(),
+                window: e.window.clone(),
+                quality: e.quality,
+                reason: e.reason.clone(),
+                artifact_ref: e.artifact_ref.clone(),
+            })
+            .collect();
+        evidence::aggregate_by_resource(&records)
     }
 
     /// 提交方案：进入 Planning；返回计划哈希（审批键）。
@@ -207,10 +311,12 @@ impl DiagnosticSession {
         risk: RiskLevel,
         rollback: &str,
         verify_metric: &str,
+        evidence_ids: Option<Vec<String>>,
     ) -> Result<u64, String> {
         if self.evidences.is_empty() {
             return Err("提交方案前至少需要一条证据（先调用 diag_add_evidence）".to_string());
         }
+        let evidence_ids = self.resolve_evidence_ids(evidence_ids)?;
         let hash = plan_hash(description, &command_json, risk);
         self.plans.insert(
             hash,
@@ -222,6 +328,7 @@ impl DiagnosticSession {
                 command_json,
                 rollback: rollback.to_string(),
                 verify_metric: verify_metric.to_string(),
+                evidence_ids,
             },
         );
         self.next_id += 1;
@@ -229,6 +336,26 @@ impl DiagnosticSession {
             self.phase = Phase::Planning;
         }
         Ok(hash)
+    }
+
+    /// 校验方案引用的证据编号：必须存在于本会话。
+    /// 未指定时默认引用全部证据——结论必须能追溯到具体 evidence_id。
+    fn resolve_evidence_ids(&self, requested: Option<Vec<String>>) -> Result<Vec<String>, String> {
+        let known: Vec<String> = self.evidences.iter().map(|e| evidence::evidence_id(e.id)).collect();
+        match requested {
+            None => Ok(known),
+            Some(list) => {
+                if list.is_empty() {
+                    return Err("evidence_ids 不能为空：方案必须绑定证据（省略该参数则默认引用全部证据）".to_string());
+                }
+                for id in &list {
+                    if !known.contains(id) {
+                        return Err(format!("证据 {id} 不存在于本会话（可用：{}）", known.join(", ")));
+                    }
+                }
+                Ok(list)
+            }
+        }
     }
 
     /// 请求审批：计划哈希对应 L3 时必须给出凭证（consume 由 mcppolicy 校验）。
@@ -292,11 +419,23 @@ impl DiagnosticSession {
             "evidences": self.evidences.iter().map(|e| json!({
                 "id": e.id, "ts": e.ts_unix, "source": e.source,
                 "fact": e.fact, "hypothesis": e.hypothesis, "confidence": e.confidence.as_str(),
+                // 证据契约字段（#39）：与 Evidence Contract 对齐
+                "evidence_id": evidence::evidence_id(e.id),
+                "resource_id": e.resource_id,
+                "kind": e.kind,
+                "observed_at": evidence::rfc3339_utc(e.ts_unix),
+                "value": e.value,
+                "unit": e.unit,
+                "window": e.window,
+                "quality": e.quality.as_str(),
+                "reason": e.reason,
+                "artifact_ref": e.artifact_ref,
             })).collect::<Vec<_>>(),
             "plans": self.plans.values().map(|p| json!({
                 "id": p.id, "hash": format!("{:016x}", p.hash), "description": p.description,
                 "risk": p.risk.as_str(), "command": p.command_json,
                 "rollback": p.rollback, "verify_metric": p.verify_metric,
+                "evidence_ids": p.evidence_ids,
             })).collect::<Vec<_>>(),
             "approved": self.approved.map(|(h, t)| json!({"plan_hash": format!("{h:016x}"), "at": t})),
             "execution": self.execution.as_ref().map(|e| json!({"ok": e.ok, "message": e.message, "at": e.at_unix})),
@@ -313,6 +452,31 @@ impl DiagnosticSession {
 
         let mut evidences = Vec::new();
         for e in v.get("evidences").and_then(|x| x.as_array()).into_iter().flatten() {
+            // 旧会话（#39 之前）没有契约字段：降级为 stale 并写明原因，
+            // 不把「历史记录缺结构」伪装成正常读数。
+            let legacy = e.get("evidence_id").is_none();
+            let resource_id = e.get("resource_id").and_then(|x| x.as_str()).unwrap_or("res_local").to_string();
+            let kind = e
+                .get("kind")
+                .and_then(|x| x.as_str())
+                .unwrap_or(if legacy { "legacy.fact" } else { "misc.fact" })
+                .to_string();
+            let value = e.get("value").cloned().filter(|x| !x.is_null());
+            let unit = e.get("unit").and_then(|x| x.as_str()).map(String::from);
+            let window = e.get("window").and_then(|x| x.as_str()).map(String::from);
+            let mut quality = e
+                .get("quality")
+                .and_then(|x| x.as_str())
+                .and_then(Quality::parse)
+                .unwrap_or(Quality::Stale);
+            let mut reason = e.get("reason").and_then(|x| x.as_str()).map(String::from);
+            if legacy {
+                quality = Quality::Stale;
+                reason = Some("会话记录早于证据契约(#39)：仅保留原始文本，未结构化".to_string());
+            }
+            if !quality.is_valid() && reason.as_ref().is_none_or(|r| r.trim().is_empty()) {
+                reason = Some("历史记录缺少质量原因".to_string());
+            }
             evidences.push(Evidence {
                 id: e.get("id").and_then(|x| x.as_u64()).unwrap_or(0),
                 ts_unix: e.get("ts").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -320,6 +484,14 @@ impl DiagnosticSession {
                 fact: e.get("fact").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 hypothesis: e.get("hypothesis").and_then(|x| x.as_str()).map(String::from),
                 confidence: Confidence::parse(e.get("confidence").and_then(|x| x.as_str()).unwrap_or("high")),
+                resource_id,
+                kind,
+                value,
+                unit,
+                window,
+                quality,
+                reason,
+                artifact_ref: e.get("artifact_ref").and_then(|x| x.as_str()).map(String::from),
             });
         }
 
@@ -337,6 +509,11 @@ impl DiagnosticSession {
                     command_json: p.get("command").cloned().unwrap_or(Value::Null),
                     rollback: p.get("rollback").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                     verify_metric: p.get("verify_metric").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    evidence_ids: p
+                        .get("evidence_ids")
+                        .and_then(|x| x.as_array())
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .unwrap_or_default(),
                 },
             );
         }
@@ -562,7 +739,7 @@ mod tests {
         // 2. 提交方案（限流 ffmpeg 所在分组到 50%,回滚=恢复 max）
         let cmd = json!({"kind": "cg_set", "group": "media", "pct": 50});
         let h = sess
-            .submit_plan("将 media 分组 CPU 限到 50%", cmd.clone(), RiskLevel::L2, "恢复 cpu.max 为 max", "psi.cpu.some avg10 < 20")
+            .submit_plan("将 media 分组 CPU 限到 50%", cmd.clone(), RiskLevel::L2, "恢复 cpu.max 为 max", "psi.cpu.some avg10 < 20", None)
             .unwrap();
         assert_eq!(sess.phase, Phase::Planning);
         assert_eq!(sess.phase.next_action(), "diag_approve");
@@ -589,7 +766,7 @@ mod tests {
         sess.add_evidence("ps", "pid 4242 占用 180% CPU", None, Confidence::High);
         let cmd = json!({"kind": "signal", "pid": 4242, "sig": 9});
         let h = sess
-            .submit_plan("KILL pid 4242", cmd, RiskLevel::L3, "无", "进程消失")
+            .submit_plan("KILL pid 4242", cmd, RiskLevel::L3, "无", "进程消失", None)
             .unwrap();
 
         // L3 无凭证：拒绝
@@ -604,13 +781,13 @@ mod tests {
         // 计划变更（提交新哈希的同描述? 内容不同 → 新哈希）→ 旧审批失效
         let cmd2 = json!({"kind": "signal", "pid": 9999, "sig": 9});
         let h2 = sess
-            .submit_plan("KILL pid 9999", cmd2, RiskLevel::L3, "无", "进程消失")
+            .submit_plan("KILL pid 9999", cmd2, RiskLevel::L3, "无", "进程消失", None)
             .unwrap();
         assert_ne!(h, h2);
         assert!(sess.can_execute(h2).is_err(), "新计划未审批");
         // 内容相同的计划 → 哈希一致
         let h3 = sess
-            .submit_plan("KILL pid 4242", json!({"kind": "signal", "pid": 4242, "sig": 9}), RiskLevel::L3, "无", "进程消失")
+            .submit_plan("KILL pid 4242", json!({"kind": "signal", "pid": 4242, "sig": 9}), RiskLevel::L3, "无", "进程消失", None)
             .unwrap();
         assert_eq!(h, h3, "同内容同哈希(幂等审批)");
     }
@@ -619,12 +796,12 @@ mod tests {
     fn plan_requires_evidence_first() {
         let mut sess = DiagnosticSession::new();
         let err = sess
-            .submit_plan("blind", json!({"kind": "nice", "pid": 1, "nice": 5}), RiskLevel::L2, "restore", "metric")
+            .submit_plan("blind", json!({"kind": "nice", "pid": 1, "nice": 5}), RiskLevel::L2, "restore", "metric", None)
             .unwrap_err();
         assert!(err.contains("至少需要一条证据"), "{err}");
         sess.add_evidence("proc", "cpu 90%", None, Confidence::High);
         assert!(sess
-            .submit_plan("now grounded", json!({"kind": "nice", "pid": 1, "nice": 5}), RiskLevel::L2, "restore", "metric")
+            .submit_plan("now grounded", json!({"kind": "nice", "pid": 1, "nice": 5}), RiskLevel::L2, "restore", "metric", None)
             .is_ok());
     }
 
@@ -633,7 +810,7 @@ mod tests {
         let mut sess = DiagnosticSession::new();
         sess.add_evidence("psi", "memory.some avg10=60", Some("真实压力"), Confidence::Medium);
         let h = sess
-            .submit_plan("nice", json!({"kind": "nice", "pid": 7, "nice": 10}), RiskLevel::L2, "nice=0", "psi<20")
+            .submit_plan("nice", json!({"kind": "nice", "pid": 7, "nice": 10}), RiskLevel::L2, "nice=0", "psi<20", None)
             .unwrap();
         sess.approve(h, true, Ok(())).unwrap();
         sess.record_execution(h, true, "ok").unwrap();
@@ -758,5 +935,117 @@ mod tests {
         assert_eq!(h1, h2);
         let h3 = plan_hash("d", &json!({"a": 1}), RiskLevel::L3);
         assert_ne!(h1, h3);
+    }
+}
+
+#[cfg(test)]
+mod evidence_contract_tests {
+    use super::*;
+    use monitor_core::evidence::{EvidenceRecord, Quality};
+
+    fn valid() -> EvidenceRecord {
+        let mut r = EvidenceRecord::new("", "res_local", "system-monitor", "cpu.throttling");
+        r.value = Some(serde_json::json!(35.2));
+        r.unit = Some("percent".into());
+        r.window = Some("5m".into());
+        r
+    }
+
+    #[test]
+    fn legacy_add_evidence_fills_contract_defaults() {
+        let mut s = DiagnosticSession::new();
+        let ev = s.add_evidence("/proc/stat", "cpu 95%", Some("ffmpeg 占用"), Confidence::High);
+        assert_eq!(ev.kind, "misc.fact");
+        assert_eq!(ev.quality, Quality::Valid);
+        assert_eq!(ev.resource_id, "res_local");
+        assert_eq!(ev.value, Some(serde_json::json!("cpu 95%")));
+        let j = s.evidence_contract_json();
+        assert_eq!(j[0]["evidence_id"], "ev_001");
+        assert_eq!(j[0]["quality"], "valid");
+        assert!(j[0]["observed_at"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn structured_evidence_requires_reason_when_not_valid() {
+        let mut s = DiagnosticSession::new();
+        let mut r = valid();
+        r.quality = Quality::Unsupported;
+        r.value = None;
+        let err = s.add_evidence_record(r.clone(), "PSI 不可用", None, Confidence::High).unwrap_err();
+        assert!(err.contains("reason"), "{err}");
+        r.reason = Some("内核未启用 PSI".into());
+        let ev = s.add_evidence_record(r, "PSI 不可用", None, Confidence::High).unwrap();
+        assert_eq!(ev.quality, Quality::Unsupported);
+        assert_eq!(ev.reason.as_deref(), Some("内核未启用 PSI"));
+    }
+
+    #[test]
+    fn plan_binds_evidence_ids() {
+        let mut s = DiagnosticSession::new();
+        s.add_evidence_record(valid(), "cpu 95%", None, Confidence::High).unwrap();
+        let h = s
+            .submit_plan(
+                "限流",
+                serde_json::json!({"kind":"cg_set","group":"media","pct":50}),
+                RiskLevel::L2,
+                "恢复",
+                "psi<20",
+                None,
+            )
+            .unwrap();
+        assert_eq!(s.plans[&h].evidence_ids, vec!["ev_001".to_string()]);
+        let h2 = s
+            .submit_plan(
+                "限流2",
+                serde_json::json!({"kind":"cg_set","group":"media","pct":40}),
+                RiskLevel::L2,
+                "恢复",
+                "psi<20",
+                Some(vec!["ev_001".into()]),
+            )
+            .unwrap();
+        assert_eq!(s.plans[&h2].evidence_ids, vec!["ev_001".to_string()]);
+        let err = s
+            .submit_plan(
+                "限流3",
+                serde_json::json!({"kind":"cg_set","group":"media","pct":30}),
+                RiskLevel::L2,
+                "恢复",
+                "psi<20",
+                Some(vec!["ev_999".into()]),
+            )
+            .unwrap_err();
+        assert!(err.contains("ev_999"), "{err}");
+    }
+
+    #[test]
+    fn legacy_session_load_is_marked_stale() {
+        let legacy = serde_json::json!({
+            "id": "diag-1-2-3", "phase": "collecting", "created_at": 1,
+            "evidences": [{"id": 1, "ts": 1000, "source": "/proc/stat", "fact": "cpu 95%", "hypothesis": null, "confidence": "high"}],
+            "plans": [], "next_id": 2,
+        });
+        let s = DiagnosticSession::from_json(&legacy).unwrap();
+        assert_eq!(s.evidences[0].quality, Quality::Stale);
+        assert!(s.evidences[0].reason.as_ref().unwrap().contains("#39"));
+        assert_eq!(s.evidences[0].kind, "legacy.fact");
+    }
+
+    #[test]
+    fn evidence_summary_groups_by_resource() {
+        let mut s = DiagnosticSession::new();
+        let mut a = valid();
+        a.resource_id = "res_a".into();
+        s.add_evidence_record(a, "a", None, Confidence::High).unwrap();
+        let mut b = valid();
+        b.resource_id = "res_b".into();
+        b.quality = Quality::Stale;
+        b.reason = Some("采样过期".into());
+        s.add_evidence_record(b, "b", None, Confidence::High).unwrap();
+        let sum = s.evidence_summary();
+        assert_eq!(sum.len(), 2);
+        assert_eq!(sum[0].resource_id, "res_a");
+        assert_eq!(sum[0].valid, 1);
+        assert_eq!(sum[1].stale, 1);
     }
 }

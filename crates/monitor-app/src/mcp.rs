@@ -560,16 +560,115 @@ impl Server {
                     "medium" => crate::diagnose::Confidence::Medium,
                     _ => crate::diagnose::Confidence::High,
                 };
+                // ---- 证据契约字段（#39）----
+                let host = args.get("host").and_then(|v| v.as_str());
+                let resource_id = match args.get("resource_id").and_then(|v| v.as_str()) {
+                    Some(r) if !r.trim().is_empty() => r.to_string(),
+                    _ => match host {
+                        Some(h) if h != "local" => monitor_core::evidence::resource_id_for_host(h),
+                        _ => "res_local".to_string(),
+                    },
+                };
+                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("misc.fact");
+                let quality = match args.get("quality").and_then(|v| v.as_str()) {
+                    Some(q) => monitor_core::evidence::Quality::parse(q)
+                        .ok_or_else(|| format!("quality 非法：{q}（取值 valid/stale/unsupported/error）"))?,
+                    None => monitor_core::evidence::Quality::Valid,
+                };
+                let reason = args.get("reason").and_then(|v| v.as_str()).map(String::from);
+                let unit = args.get("unit").and_then(|v| v.as_str()).map(String::from);
+                let window = args.get("window").and_then(|v| v.as_str()).map(String::from);
+                let artifact_ref = args.get("artifact_ref").and_then(|v| v.as_str()).map(String::from);
+                let explicit_value = match args.get("value") {
+                    Some(v) if !v.is_null() => Some(v.clone()),
+                    Some(_) => None,
+                    None => None,
+                };
+                let value = match explicit_value {
+                    Some(v) => Some(v),
+                    // 未显式给 value：valid 用事实文本兜底；非 valid 保持缺省（不伪造读数）
+                    None if quality.is_valid() => Some(json!(fact)),
+                    None => None,
+                };
+                let mut record = monitor_core::evidence::EvidenceRecord::new("", &resource_id, source, kind);
+                record.value = value;
+                record.unit = unit;
+                record.window = window;
+                record.quality = quality;
+                record.reason = reason;
+                record.artifact_ref = artifact_ref;
+                // 契约校验在会话分配 evidence_id 之后统一进行（见 add_evidence_record）
                 let mut store = self.diag_store.lock().map_err(|e| e.to_string())?;
-                let (evidence_id, phase, next) = {
+                let (evidence_json, phase, next) = {
                     let sess = store.get_mut(id).ok_or_else(|| format!("会话 {id} 不存在"))?;
-                    let ev = sess.add_evidence(source, fact, hypothesis, conf);
-                    (ev.id, sess.phase.as_str(), sess.next_action())
+                    let ev = sess
+                        .add_evidence_record(record, fact, hypothesis, conf)
+                        .map_err(|e| format!("证据契约校验失败：{e}"))?;
+                    let ev_id = ev.id;
+                    let contract = sess
+                        .evidence_contract_json()
+                        .into_iter()
+                        .find(|j| j["evidence_id"].as_str() == Some(&monitor_core::evidence::evidence_id(ev_id)))
+                        .unwrap_or(Value::Null);
+                    (contract, sess.phase.as_str(), sess.next_action())
                 };
                 let _ = store.persist(id);
                 Ok(json!({
-                    "session": id, "evidence_id": evidence_id,
+                    "session": id,
+                    "evidence_id": evidence_json["evidence_id"],
+                    "resource_id": evidence_json["resource_id"],
+                    "kind": evidence_json["kind"],
+                    "quality": evidence_json["quality"],
                     "phase": phase, "next_action": next,
+                    "evidence": evidence_json,
+                }))
+            }
+            "diag_evidence_list" => {
+                let store = self.diag_store.lock().map_err(|e| e.to_string())?;
+                let resource_filter = args.get("resource_id").and_then(|v| v.as_str());
+                let session_filter = args.get("session").and_then(|v| v.as_str());
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 64) as usize;
+                // 会话按创建时间倒序（最近的先看），最多扫描 limit 个会话
+                let mut ids = store.ids();
+                ids.sort_by_key(|sid| std::cmp::Reverse(store.get(sid).map(|s| s.created_at()).unwrap_or(0)));
+                let mut sessions: Vec<String> = Vec::new();
+                let mut evidences: Vec<Value> = Vec::new();
+                for sid in ids {
+                    if let Some(want) = session_filter
+                        && sid != want
+                    {
+                        continue;
+                    }
+                    let Some(sess) = store.get(&sid) else { continue };
+                    sessions.push(sid.clone());
+                    for e in sess.evidence_contract_json() {
+                        if let Some(f) = resource_filter
+                            && e["resource_id"].as_str() != Some(f)
+                        {
+                            continue;
+                        }
+                        evidences.push(e);
+                    }
+                    if session_filter.is_some() {
+                        break;
+                    }
+                    if sessions.len() >= limit {
+                        break;
+                    }
+                }
+                let records: Vec<monitor_core::evidence::EvidenceRecord> = evidences
+                    .iter()
+                    .filter_map(monitor_core::evidence::EvidenceRecord::from_json)
+                    .collect();
+                let by_resource = monitor_core::evidence::aggregate_by_resource(&records);
+                Ok(json!({
+                    "schema": "evidence-contract/v1",
+                    "sessions": sessions,
+                    "total": evidences.len(),
+                    "evidences": evidences,
+                    "by_resource": by_resource.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
+                    "next_action": "diag_evidence_list",
+                    "hint": "evidence 为契约字段视图；by_resource 按 resource_id 聚合，多主机不串味",
                 }))
             }
             "diag_submit_plan" => {
@@ -579,11 +678,27 @@ impl Server {
                 let rollback = args.get("rollback").and_then(|v| v.as_str()).unwrap_or("");
                 let verify = args.get("verify_metric").and_then(|v| v.as_str()).unwrap_or("");
                 let risk = derive_risk(&command)?;
+                let evidence_ids = match args.get("evidence_ids") {
+                    Some(Value::Array(list)) => {
+                        let mut out = Vec::new();
+                        for x in list {
+                            out.push(
+                                x.as_str()
+                                    .ok_or("evidence_ids 必须是字符串数组（如 [\"ev_001\"]）")?
+                                    .to_string(),
+                            );
+                        }
+                        Some(out)
+                    }
+                    Some(_) => return Err("evidence_ids 必须是字符串数组（如 [\"ev_001\"]）".to_string()),
+                    None => None,
+                };
                 let mut store = self.diag_store.lock().map_err(|e| e.to_string())?;
-                let (h, phase, next) = {
+                let (h, phase, next, bound) = {
                     let sess = store.get_mut(id).ok_or_else(|| format!("会话 {id} 不存在"))?;
-                    let h = sess.submit_plan(description, command, risk, rollback, verify)?;
-                    (h, sess.phase.as_str(), sess.next_action())
+                    let h = sess.submit_plan(description, command, risk, rollback, verify, evidence_ids)?;
+                    let bound = sess.plans.get(&h).map(|p| p.evidence_ids.clone()).unwrap_or_default();
+                    (h, sess.phase.as_str(), sess.next_action(), bound)
                 };
                 let _ = store.persist(id);
                 let mut warnings: Vec<&str> = Vec::new();
@@ -596,6 +711,7 @@ impl Server {
                 Ok(json!({
                     "session": id, "plan_hash": format!("{h:016x}"), "risk": risk.as_str(),
                     "phase": phase, "next_action": next, "warnings": warnings,
+                    "evidence_ids": bound,
                 }))
             }
             "diag_approve" => {
@@ -1250,13 +1366,22 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "diag_add_evidence",
-            "向会话追加证据(事实/推断/置信度)。",
+            "向会话追加证据(事实/推断/置信度)。证据按 Evidence Contract 结构化：kind/value/unit/window 描述读数，quality(valid/stale/unsupported/error)+reason 标注质量，resource_id 绑定资源(多主机不串味)。非 valid 必须给 reason，否则拒绝。",
             json!({
                 "session": {"type": "string"},
                 "source": {"type": "string"},
                 "fact": {"type": "string"},
                 "hypothesis": {"type": "string"},
                 "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+                "kind": {"type": "string", "description": "指标种类，如 cpu.throttling / psi.cpu.some"},
+                "value": {"type": ["number", "string"], "description": "读数；省略时 quality=valid 用 fact 文本兜底"},
+                "unit": {"type": "string", "description": "单位，如 percent / bytes / count"},
+                "window": {"type": "string", "description": "统计窗口，如 5m / 1h / instant"},
+                "quality": {"type": "string", "enum": ["valid", "stale", "unsupported", "error"]},
+                "reason": {"type": "string", "description": "非 valid 必填：为什么不是正常值"},
+                "resource_id": {"type": "string", "description": "资源标识；省略时由 host 推导"},
+                "host": {"type": "string", "description": "被观测主机，用于推导 resource_id"},
+                "artifact_ref": {"type": "string", "description": "产物引用（截图/日志片段）"},
             }),
             &["session", "fact"],
         ),
@@ -1298,6 +1423,16 @@ fn tools() -> Vec<Value> {
             "diag_status",
             "查看会话状态/报告(含证据链与审计要素)，返回 next_action 指示下一步工具；省略 session 时列出最近会话摘要（limit 默认 20，最大 64）。",
             json!({"session": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 64}}),
+            &[],
+        ),
+        tool(
+            "diag_evidence_list",
+            "按证据契约列出证据(evidence-contract/v1)：evidence_id/resource_id/kind/observed_at/value/unit/window/quality/reason/artifact_ref，并按 resource_id 聚合(by_resource)，多主机场景不串味。",
+            json!({
+                "session": {"type": "string", "description": "只列该会话的证据；省略则汇总最近会话"},
+                "resource_id": {"type": "string", "description": "只列该资源的证据"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 64},
+            }),
             &[],
         ),
         tool(
@@ -1915,5 +2050,149 @@ mod tests {
         let v: Value = serde_json::from_str(text).unwrap();
         assert_eq!(v["host"], "本地");
         assert!(v["cpu"]["count"].as_u64().unwrap() > 0);
+    }
+}
+
+#[cfg(test)]
+mod evidence_contract_tests {
+    use super::*;
+
+    fn call(server: &mut Server, line: &str) -> Value {
+        let msg: Value = serde_json::from_str(line).unwrap();
+        handle(server, &msg).unwrap()
+    }
+
+    fn payload(r: &Value) -> Value {
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn start_session(s: &mut Server) -> String {
+        let r = call(
+            s,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diag_start","arguments":{}}}"#,
+        );
+        payload(&r)["session"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn evidence_is_structured_with_quality_and_resource() {
+        let mut s = Server::new();
+        let sid = start_session(&mut s);
+        let req = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "diag_add_evidence", "arguments": {
+                "session": sid.clone(), "source": "system-monitor", "fact": "cpu throttling 35.2%",
+                "kind": "cpu.throttling", "value": 35.2, "unit": "percent", "window": "5m"
+            }}
+        });
+        let r = call(&mut s, &req.to_string());
+        assert_eq!(r["result"]["isError"], false);
+        let v = payload(&r);
+        assert_eq!(v["evidence_id"], "ev_001");
+        assert_eq!(v["quality"], "valid");
+        assert_eq!(v["resource_id"], "res_local");
+        assert_eq!(v["evidence"]["kind"], "cpu.throttling");
+        assert_eq!(v["evidence"]["unit"], "percent");
+        assert_eq!(v["evidence"]["window"], "5m");
+    }
+
+    #[test]
+    fn non_valid_quality_requires_reason() {
+        let mut s = Server::new();
+        let sid = start_session(&mut s);
+        let req = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "diag_add_evidence", "arguments": {
+                "session": sid.clone(), "fact": "PSI 读不到", "kind": "psi.cpu.some", "quality": "unsupported"
+            }}
+        });
+        let r = call(&mut s, &req.to_string());
+        assert_eq!(r["result"]["isError"], true);
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("reason"), "{text}");
+        let req = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "diag_add_evidence", "arguments": {
+                "session": sid.clone(), "fact": "PSI 读不到", "kind": "psi.cpu.some",
+                "quality": "unsupported", "reason": "内核未启用 PSI"
+            }}
+        });
+        let r = call(&mut s, &req.to_string());
+        assert_eq!(r["result"]["isError"], false);
+        let v = payload(&r);
+        assert_eq!(v["quality"], "unsupported");
+        assert_eq!(v["evidence"]["reason"], "内核未启用 PSI");
+        assert!(v["evidence"]["value"].is_null(), "unsupported 证据不应带读数：{v}");
+    }
+
+    #[test]
+    fn evidence_list_aggregates_by_resource() {
+        let mut s = Server::new();
+        let sid = start_session(&mut s);
+        for (host, kind) in [("local", "cpu.throttling"), ("root@pi-01", "psi.cpu.some")] {
+            let req = json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "diag_add_evidence", "arguments": {
+                    "session": sid.clone(), "fact": "x", "kind": kind, "host": host
+                }}
+            });
+            let r = call(&mut s, &req.to_string());
+            assert_eq!(r["result"]["isError"], false, "{r}");
+        }
+        let req = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "diag_evidence_list", "arguments": {"session": sid.clone()}}
+        });
+        let r = call(&mut s, &req.to_string());
+        assert_eq!(r["result"]["isError"], false);
+        let v = payload(&r);
+        assert_eq!(v["schema"], "evidence-contract/v1");
+        let by = v["by_resource"].as_array().unwrap();
+        assert_eq!(by.len(), 2, "两个资源不串味：{v}");
+        assert!(by.iter().any(|x| x["resource_id"] == "res_local"));
+        assert!(by.iter().any(|x| x["resource_id"] == "res_root_pi_01"));
+        for e in v["evidences"].as_array().unwrap() {
+            assert!(e["evidence_id"].as_str().unwrap().starts_with("ev_"));
+            assert!(e["observed_at"].as_str().unwrap().ends_with('Z'));
+            assert!(["valid", "stale", "unsupported", "error"].contains(&e["quality"].as_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn plan_binds_evidence_ids_and_rejects_unknown() {
+        let mut s = Server::new();
+        let sid = start_session(&mut s);
+        let req = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "diag_add_evidence", "arguments": {
+                "session": sid.clone(), "fact": "cpu 90%", "kind": "cpu.utilization", "value": 90
+            }}
+        });
+        assert_eq!(call(&mut s, &req.to_string())["result"]["isError"], false);
+        let req = json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "diag_submit_plan", "arguments": {
+                "session": sid.clone(), "description": "x",
+                "command": {"kind": "nice", "pid": 7, "nice": 10},
+                "evidence_ids": ["ev_999"]
+            }}
+        });
+        let r = call(&mut s, &req.to_string());
+        assert_eq!(r["result"]["isError"], true);
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("ev_999"), "{text}");
+        let req = json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "diag_submit_plan", "arguments": {
+                "session": sid.clone(), "description": "x",
+                "command": {"kind": "nice", "pid": 7, "nice": 10},
+                "evidence_ids": ["ev_001"]
+            }}
+        });
+        let r = call(&mut s, &req.to_string());
+        assert_eq!(r["result"]["isError"], false);
+        let v = payload(&r);
+        assert_eq!(v["evidence_ids"][0], "ev_001");
     }
 }
