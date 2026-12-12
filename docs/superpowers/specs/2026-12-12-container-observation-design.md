@@ -27,7 +27,7 @@
 | PIDs / 上限 | `cgroup.procs` / `pids.max` | 标 `unsupported` |
 | IO 字节 | `io.stat` 的 `rbytes`/`wbytes` | 标 `unsupported` |
 | CPU 配额 | `cpu.max` 原文 | 标 `unsupported` |
-| 命名空间 | `/proc/<pid>/ns/*` inode + 与宿主比对 | 未列出（不产证据） |
+| 命名空间 | `/proc/<pid>/ns/*` inode + 与宿主比对 | 标 `unsupported` + 原因（需同 user namespace 权限或 CAP_SYS_PTRACE） |
 | 启动时间 | 容器内最早进程的 `starttime` + `btime` | 标 `unsupported` |
 | 镜像 | 运行时元数据（本仓不可得） | 标 `unsupported` + 原因 |
 
@@ -90,6 +90,9 @@ kind 命名（全部 `container.*`）：
   `--cgroupns=host` 才有宿主视图）；此时返回 0 个容器并显式说明原因，
   **不假装「没有容器」**。
 - 镜像、容器名、K8s 命名空间不可得（需运行时元数据）。
+- **命名空间维度**：实测（跨 user namespace 视图）发现 `/proc/<pid>/ns/*` 的 inode 对
+  跨 user namespace 的进程不可读 ⇒ 该维度按契约标 `unsupported` + 原因，
+  **不能被读成「容器没有命名空间」**；在同 user namespace 的真实主机上可正常读出。
 - 远端容器观测未实现。
 - 与 manage-agent#15 的分工：本仓负责 cgroupfs 采集与证据结构；#15 负责 eBPF 侧
   元数据注入；两侧共享同一套 `resource_id` 与证据结构。

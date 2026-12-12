@@ -148,6 +148,13 @@ def main():
             check("非 valid 的容器证据不带读数",
                   all(e.get("value") is None for e in cev2 if e.get("quality") != "valid"), str(cev2)[:200])
             check("容器带 cgroup 路径", all(str(c.get("cgroup_path") or "") for c in cts), str(cts)[:200])
+            for c in cts:
+                rid = c.get("resource_id")
+                ns_evs = [e for e in cev2
+                          if e.get("resource_id") == rid and str(e.get("kind", "")).startswith("container.namespace")]
+                has_valid = any(e.get("quality") == "valid" for e in ns_evs)
+                has_reason = any(e.get("quality") != "valid" and str(e.get("reason") or "").strip() for e in ns_evs)
+                check(f"容器 {rid} 的命名空间维度要么有读数要么带原因", has_valid or has_reason, str(ns_evs)[:200])
         else:
             check("看不到容器时必须说明原因", bool(str(cont.get("note") or "").strip()), str(cont)[:200])
             if os.environ.get("SM_EXPECT_CONTAINERS") == "1":
