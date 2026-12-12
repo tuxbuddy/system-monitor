@@ -120,6 +120,8 @@ Prometheus **不输出该序列**（改由 `system_monitor_metric_available{metr
 
 **能力不支持时的行为**：镜像、容器名、K8s 命名空间需要运行时元数据（docker inspect /
 CRI），本仓拿不到 ⇒ 标 `quality=unsupported` + 原因，**不返回占位值**；
+命名空间 inode 读不到（需同 user namespace 权限或 CAP_SYS_PTRACE）时同样标
+`unsupported` + 原因，**不会被读成「容器没有命名空间」**；
 容器处于 cgroup 命名空间内时看不到宿主其它容器，会显式说明原因，而不是回答
 「没有容器」。详见 `docs/superpowers/specs/2026-12-12-container-observation-design.md`。
 

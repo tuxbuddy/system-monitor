@@ -184,8 +184,8 @@ pub struct ContainerInfo {
     pub memory_current: Option<u64>,
     /// memory.max 原文。
     pub memory_max: Option<String>,
-    /// pids.max。
-    pub pids_max: Option<u64>,
+    /// pids.max 原文（"max" 或上限数字；与 cpu.max / memory.max 同构）。
+    pub pids_max: Option<String>,
     /// 累计读字节（io.stat）。
     pub io_read_bytes: Option<u64>,
     /// 累计写字节（io.stat）。
@@ -333,8 +333,8 @@ impl ContainerInfo {
         );
         push(
             "container.limits.pids",
-            self.pids_max.map(|v| json!(v)),
-            "count",
+            self.pids_max.clone().map(|v| json!(v)),
+            "text",
             "instant",
             Some("读不到 pids.max".to_string()),
         );
@@ -359,6 +359,16 @@ impl ContainerInfo {
                 "text",
                 "instant",
                 None,
+            );
+        }
+        if self.namespaces.is_empty() {
+            // 读不到 ≠ 不存在：明确说明原因，避免被读成「容器没有命名空间」。
+            push(
+                "container.namespace",
+                None,
+                "text",
+                "instant",
+                Some("读不到容器进程的命名空间 inode：需同 user namespace 权限或 CAP_SYS_PTRACE".to_string()),
             );
         }
         out
@@ -491,7 +501,7 @@ fn collect_container(root: &Path, rel: &str, identity: ContainerIdentity) -> Con
         cpu_max: std::fs::read_to_string(dir.join("cpu.max")).ok().map(|s| s.trim().to_string()),
         memory_current: read_u64(&dir.join("memory.current")),
         memory_max: std::fs::read_to_string(dir.join("memory.max")).ok().map(|s| s.trim().to_string()),
-        pids_max: read_u64(&dir.join("pids.max")),
+        pids_max: std::fs::read_to_string(dir.join("pids.max")).ok().map(|s| s.trim().to_string()),
         io_read_bytes: io_stat.get("rbytes").copied(),
         io_write_bytes: io_stat.get("wbytes").copied(),
         start_time,
@@ -647,6 +657,11 @@ mod tests {
         assert!(image.value.is_none(), "unsupported 不得带读数");
         let pod = evs.iter().find(|e| e.kind == "container.identity.pod_uid").unwrap();
         assert_eq!(pod.quality, Quality::Unsupported);
+        // 命名空间读不到时必须标 unsupported + 原因（不能读成「没有命名空间」）
+        let ns = evs.iter().find(|e| e.kind == "container.namespace").expect("应有命名空间维度证据");
+        assert_eq!(ns.quality, Quality::Unsupported);
+        assert!(ns.reason.is_some(), "命名空间维度必须带原因");
+        assert!(ns.value.is_none());
         // 每个证据都必须通过契约校验。
         for e in &evs {
             e.validate().expect("证据必须符合契约");
