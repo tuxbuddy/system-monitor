@@ -51,6 +51,46 @@ impl Task {
     }
 }
 
+impl Task {
+    /// 网络传输用的 JSON 形态（协议只接受封闭的任务集合，不接受任意 shell）。
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::CollectOverview => json!({"kind": "collect_overview"}),
+            Self::ReadProcess { pid } => json!({"kind": "read_process", "pid": pid}),
+            Self::ConstrainedControl { kind, pid } => json!({
+                "kind": "constrained_control",
+                "pid": pid,
+                "control": match kind {
+                    ConstrainedKind::NiceLowerPriority { value } => json!({"kind": "nice_lower_priority", "value": value}),
+                },
+            }),
+        }
+    }
+
+    /// 从 JSON 还原任务；未知类型一律拒绝（封闭集合的边界）。
+    pub fn from_json(v: &Value) -> Result<Task, String> {
+        match v.get("kind").and_then(|x| x.as_str()) {
+            Some("collect_overview") => Ok(Task::CollectOverview),
+            Some("read_process") => {
+                let pid = v.get("pid").and_then(|x| x.as_i64()).ok_or("read_process 缺 pid")? as i32;
+                Ok(Task::ReadProcess { pid })
+            }
+            Some("constrained_control") => {
+                let pid = v.get("pid").and_then(|x| x.as_i64()).ok_or("constrained_control 缺 pid")? as i32;
+                let c = v.get("control").ok_or("constrained_control 缺 control 描述")?;
+                match c.get("kind").and_then(|x| x.as_str()) {
+                    Some("nice_lower_priority") => {
+                        let value = c.get("value").and_then(|x| x.as_i64()).ok_or("nice_lower_priority 缺 value")? as i32;
+                        Ok(Task::ConstrainedControl { kind: ConstrainedKind::NiceLowerPriority { value }, pid })
+                    }
+                    other => Err(format!("不支持的控制类型：{other:?}")),
+                }
+            }
+            other => Err(format!("未知任务类型：{other:?}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,15 @@
+# 容器内 mTLS 端到端演示用镜像（#38）：agent 与控制端两个容器跑同一镜像。
+FROM rust:1.97-bookworm AS build
+WORKDIR /src
+ENV CARGO_TERM_COLOR=always
+COPY . .
+RUN cargo build --release -p monitor-agent --bin monitor-agent --example gen-pki
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/monitor-agent /usr/local/bin/monitor-agent
+COPY --from=build /src/target/release/examples/gen-pki /usr/local/bin/gen-pki
+ENTRYPOINT ["/usr/local/bin/monitor-agent"]
+CMD ["--help"]

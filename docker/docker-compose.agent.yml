@@ -1,0 +1,52 @@
+# mTLS 端到端演示（#38）：agent 容器 + 控制端容器，同一 docker 网络内走真实 mTLS。
+#
+# 用法：scripts/verify-mtls-containers.sh
+services:
+  agent:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.agent
+    image: system-monitor-agent:verify
+    command:
+      - serve
+      - --listen
+      - 0.0.0.0:9443
+      - --cert
+      - /pki/agent.crt
+      - --key
+      - /pki/agent.key
+      - --ca
+      - /pki/ca.crt
+      - --crl
+      - /pki/control.crl
+    volumes:
+      - ../.verify/pki:/pki:ro
+    networks:
+      - sm-mtls
+
+  control:
+    image: system-monitor-agent:verify
+    depends_on:
+      - agent
+    command:
+      - connect
+      - --addr
+      - agent:9443
+      - --server-name
+      - agent
+      - --cert
+      - /pki/control.crt
+      - --key
+      - /pki/control.key
+      - --ca
+      - /pki/ca.crt
+      - --task
+      - collect_overview
+    volumes:
+      - ../.verify/pki:/pki:ro
+    networks:
+      - sm-mtls
+
+networks:
+  sm-mtls:
+    driver: bridge

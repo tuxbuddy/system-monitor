@@ -25,6 +25,10 @@ impl Transport for TlsTransport { /* rustls 双向认证;recv 前 Registry::auth
 ```
 证书轮换 = 新指纹重新注册 + 旧指纹 revoke（已实现,即时生效）。
 
+> **已落地（#38）**：真实 mTLS 传输已在 `crates/monitor-agent/src/mtls.rs` 实现，
+> 设计与验收对账见 `docs/superpowers/specs/2026-12-12-agent-mtls-transport-design.md`。
+> 验证入口：`scripts/verify-mtls-containers.sh`（两个容器真实握手 + 任务下发 + 回执）。
+
 ## 资源与吞吐观察
 
 仿真内 20 台×3 轮任务在亚毫秒级完成（进程内调用）；真实网络的吞吐/延迟
