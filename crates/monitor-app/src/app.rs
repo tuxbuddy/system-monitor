@@ -215,9 +215,10 @@ struct AutoRule {
 struct SharedMetrics {
     cpu: f32,
     mem: f32,
-    temp: f32,
-    power: f32,
-    gpu: f32,
+    /// 传感器不可用 = None（不伪造 0）；导出面据此决定是否输出序列。
+    temp: Option<f32>,
+    power: Option<f32>,
+    gpu: Option<f32>,
     disk_r: f32,
     disk_w: f32,
     net_rx: f32,
@@ -616,9 +617,9 @@ impl CpuManagerApp {
         let sm = SharedMetrics {
             cpu: self.usage.total_percent,
             mem: mem_pct_now,
-            temp: self.pi.temp_c.unwrap_or(0.0),
-            power: self.pi.power.map(|p| p.core_w).unwrap_or(0.0),
-            gpu: self.pi.gpu.v3d_ghz.unwrap_or(0.0),
+            temp: self.pi.temp_c,
+            power: self.pi.power.map(|p| p.core_w),
+            gpu: self.pi.gpu.v3d_ghz,
             disk_r: self.usage.disk_read_bps / 1024.0,
             disk_w: self.usage.disk_write_bps / 1024.0,
             net_rx: self.usage.net_rx_bps / 1024.0,
@@ -633,6 +634,7 @@ impl CpuManagerApp {
             *mx = crate::metrics::MetricsSample {
                 cpu: sm.cpu,
                 mem: sm.mem,
+                // 传感器不可用时为 None：导出面据此「不输出序列」，不伪造 0
                 temp: sm.temp,
                 power: sm.power,
                 gpu_ghz: sm.gpu,
@@ -797,9 +799,9 @@ impl CpuManagerApp {
         let sm = SharedMetrics {
             cpu: self.usage.total_percent,
             mem: mem_pct_now,
-            temp: self.pi.temp_c.unwrap_or(0.0),
-            power: self.pi.power.map(|p| p.core_w).unwrap_or(0.0),
-            gpu: self.pi.gpu.v3d_ghz.unwrap_or(0.0),
+            temp: self.pi.temp_c,
+            power: self.pi.power.map(|p| p.core_w),
+            gpu: self.pi.gpu.v3d_ghz,
             disk_r: self.usage.disk_read_bps / 1024.0,
             disk_w: self.usage.disk_write_bps / 1024.0,
             net_rx: self.usage.net_rx_bps / 1024.0,
@@ -814,6 +816,7 @@ impl CpuManagerApp {
             *mx = crate::metrics::MetricsSample {
                 cpu: sm.cpu,
                 mem: sm.mem,
+                // 传感器不可用时为 None：导出面据此「不输出序列」，不伪造 0
                 temp: sm.temp,
                 power: sm.power,
                 gpu_ghz: sm.gpu,

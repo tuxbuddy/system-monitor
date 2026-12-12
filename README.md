@@ -89,6 +89,19 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
   `docs/superpowers/specs/2026-12-12-evidence-contract-design.md`
 - Qoder skill 见 `skills/system-monitor/SKILL.md`；运行 `scripts/install-skill.sh` 同步到 `~/.qoder-cn/skills/` 后可直接触发
 
+## 指标导出（/metrics）
+
+桌面版运行时会起一个只绑 `127.0.0.1` 的指标端口（默认 9876；`SM_METRICS_PORT` 改端口，
+`SM_METRICS_DISABLED=1` 关闭）：
+
+- `/metrics`：Prometheus 文本（`system_monitor_*`，固定指标集 + `host` 标签，基数有界）；
+- `/metrics.json`：兼容 JSON。
+
+**能力不支持时的行为（对齐证据契约）**：温度 / 功耗 / GPU 频率读不到时，
+Prometheus **不输出该序列**（改由 `system_monitor_metric_available{metric="temperature_celsius"}`
+标 `0`），JSON 输出 `null` 并列入 `unsupported` 数组——**不把「采不到」报成 0**，
+消费方可以据此区分「没有这个能力」与「读数为 0」。
+
 ## CI 产物（GitHub Actions）
 
 `.github/workflows/build.yml` 在 push / PR / 手动触发时跑 clippy 与测试，并产出三份构建：

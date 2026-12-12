@@ -39,6 +39,17 @@ system-monitor 是**深度诊断插件**：它不拥有资源注册表、不签�
 - `fencing` 单调递增；**倒退的投递被判为过期投递**（`stale_fencing`）并拒绝执行，
   避免旧写者覆盖新状态——这与控制面用租约 + Fencing Token 的思路一致。
 
+## 指标导出面（/metrics）
+
+桌面版运行时的 `/metrics`（Prometheus）与 `/metrics.json` 同样遵循「不支持 ≠ 正常」：
+
+- `MetricsSample` 的传感器字段是 `Option`：`None` = 该主机没有这个能力（不是 0）。
+- Prometheus：不支持的指标**不输出序列**，改由 `system_monitor_metric_available{metric=...}` 标 `0`；
+  基数有界（固定指标集 + 固定 `metric` 名）。
+- JSON：输出 `null` 并列入 `unsupported` 数组。
+- 消费方由此能区分「没有这个能力」与「读数恰好为 0」——这正是证据契约
+  `quality=unsupported` 在指标面的等价表达。
+
 ## 明确不在本仓做的事
 
 - 资源注册表与规范 `resource_id` 的生成（manage-service#6）。
