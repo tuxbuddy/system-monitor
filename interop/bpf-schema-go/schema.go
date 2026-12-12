@@ -11,6 +11,7 @@ package bpfschema
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -69,6 +70,11 @@ func ValidateEvent(raw []byte) error {
 	if !ok {
 		return newError("not_object", "事件必须是 JSON 对象")
 	}
+	return ValidateEventMap(obj)
+}
+
+// ValidateEventMap 校验已解析的事件对象（构造器与校验器共用同一条规则）。
+func ValidateEventMap(obj map[string]any) error {
 	schema, ok := obj["schema"].(string)
 	if !ok {
 		return newError("missing_schema", "事件缺少 schema 字段")
@@ -95,7 +101,7 @@ func ValidateEvent(raw []byte) error {
 	if !ok {
 		return newError("missing_value", "事件缺少 value 字段")
 	}
-	if _, ok := value.(json.Number); !ok {
+	if !isNumber(value) {
 		return newError("value_not_number", "value 必须是数值")
 	}
 	unit, ok := obj["unit"].(string)
@@ -115,9 +121,11 @@ func ValidateEvent(raw []byte) error {
 				return newError("bad_labels", "labels 的键不能为空")
 			}
 			switch val.(type) {
-			case string, json.Number, bool:
+			case string, bool:
 			default:
-				return newError("bad_labels", "labels 的值只能是字符串/数值/布尔")
+				if !isNumber(val) {
+					return newError("bad_labels", "labels 的值只能是字符串/数值/布尔")
+				}
 			}
 		}
 	}
@@ -141,6 +149,11 @@ func ValidateHistogram(raw []byte) error {
 	if !ok {
 		return newError("histogram_not_object", "直方图必须是 JSON 对象")
 	}
+	return ValidateHistogramMap(obj)
+}
+
+// ValidateHistogramMap 校验已解析的直方图对象。
+func ValidateHistogramMap(obj map[string]any) error {
 	rawBuckets, ok := obj["buckets"]
 	if !ok {
 		return newError("histogram_missing_buckets", "直方图缺少 buckets 数组")
@@ -187,6 +200,126 @@ func ValidateHistogram(raw []byte) error {
 		lastCount = count
 	}
 	return nil
+}
+
+// isNumber 判定是否为数值（json.Number 与 Go 原生数值都算）。
+func isNumber(v any) bool {
+	switch n := v.(type) {
+	case json.Number:
+		return true
+	case float64, float32, int, int32, int64, uint, uint32, uint64:
+		_ = n
+		return true
+	default:
+		return false
+	}
+}
+
+// RepresentativeQuantile 是直方图批次写入 value 的代表分位。
+const RepresentativeQuantile = "p99"
+
+// HistogramSummary 是直方图的分位数摘要（桶上界近似，保守不夸大）。
+type HistogramSummary struct {
+	Buckets    int
+	TotalCount uint64
+	P50        float64
+	P99        float64
+}
+
+// HistogramSummaryOf 计算已解析直方图的分位数摘要。
+func HistogramSummaryOf(obj map[string]any) (HistogramSummary, error) {
+	if err := ValidateHistogramMap(obj); err != nil {
+		return HistogramSummary{}, err
+	}
+	buckets, _ := obj["buckets"].([]any)
+	total := uint64(0)
+	if len(buckets) > 0 {
+		if last, ok := buckets[len(buckets)-1].(map[string]any); ok {
+			if n, ok := last["count"].(json.Number); ok {
+				if v, err := strconv.ParseUint(n.String(), 10, 64); err == nil {
+					total = v
+				}
+			}
+		}
+	}
+	quantile := func(q float64) float64 {
+		if total == 0 {
+			return 0
+		}
+		target := uint64(math.Ceil(float64(total) * q))
+		for _, b := range buckets {
+			bucket, ok := b.(map[string]any)
+			if !ok {
+				continue
+			}
+			le := 0.0
+			if n, ok := bucket["le"].(json.Number); ok {
+				le, _ = n.Float64()
+			}
+			count := uint64(0)
+			if n, ok := bucket["count"].(json.Number); ok {
+				if v, err := strconv.ParseUint(n.String(), 10, 64); err == nil {
+					count = v
+				}
+			}
+			if count >= target {
+				return le
+			}
+		}
+		if last, ok := buckets[len(buckets)-1].(map[string]any); ok {
+			if n, ok := last["le"].(json.Number); ok {
+				le, _ := n.Float64()
+				return le
+			}
+		}
+		return 0
+	}
+	return HistogramSummary{
+		Buckets:    len(buckets),
+		TotalCount: total,
+		P50:        quantile(0.5),
+		P99:        quantile(0.99),
+	}, nil
+}
+
+// HistogramBatchEvent 按共享结论构造直方图批次事件：
+// value = 代表分位（p99，桶上界近似），完整直方图走 artifact_ref。
+//
+// 这是 manage-agent#19 第 3 条的书面结论：不把 buckets 内联进 value，
+// 因为 Evidence Contract 规定 quality=valid 必须带 value。
+func HistogramBatchEvent(raw []byte, kind, observedAt, artifactRef string) (map[string]any, error) {
+	ek, ok := KindOf(kind)
+	if !ok {
+		return nil, newError("unknown_kind", "kind 不在共享命名表内")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, newError("histogram_not_object", "直方图必须是合法 JSON")
+	}
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return nil, newError("histogram_not_object", "直方图必须是 JSON 对象")
+	}
+	summary, err := HistogramSummaryOf(obj)
+	if err != nil {
+		return nil, err
+	}
+	event := map[string]any{
+		"schema":      SchemaID,
+		"kind":        ek.Kind,
+		"observed_at": observedAt,
+		"value":       summary.P99,
+		"unit":        ek.Unit,
+	}
+	if artifactRef != "" {
+		event["artifact_ref"] = artifactRef
+	}
+	if err := ValidateEventMap(event); err != nil {
+		return nil, err
+	}
+	return event, nil
 }
 
 // validRFC3339UTC 只接受 YYYY-MM-DDTHH:MM:SSZ（与 Rust 侧同口径）。

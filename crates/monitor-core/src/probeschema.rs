@@ -227,7 +227,20 @@ pub fn event_to_evidence(
     let unit = obj.get("unit").and_then(|s| s.as_str()).unwrap_or_default().to_string();
     let observed_at = obj.get("observed_at").and_then(|s| s.as_str()).unwrap_or_default().to_string();
     let value = obj.get("value").cloned().unwrap_or(Value::Null);
-    let mut rec = EvidenceRecord::new(&evidence::evidence_id(seq), resource_id, source, &kind);
+    // 事件自带身份时优先用事件里的（跨仓传递不再依赖调用方补齐）。
+    let rid = obj
+        .get("resource_id")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(resource_id)
+        .to_string();
+    let src = obj
+        .get("source")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(source)
+        .to_string();
+    let mut rec = EvidenceRecord::new(&evidence::evidence_id(seq), &rid, &src, &kind);
     rec.observed_at = observed_at;
     rec.value = Some(value);
     rec.unit = Some(unit);
@@ -328,6 +341,48 @@ pub fn histogram_summary(v: &Value) -> Result<HistogramSummary, EventError> {
     })
 }
 
+/// 直方图批次的代表分位（p99，桶上界近似，保守不夸大）。
+pub const REPRESENTATIVE_QUANTILE: &str = "p99";
+
+/// 直方图批次 → 线格式事件（manage-agent#19 第 3 条的书面结论）。
+///
+/// **承载方式**：延迟类直方图批次以「单值代表 + 产物引用」承载——
+/// - `value` = 该批次的代表分位（p99 估计）；
+/// - `artifact_ref` = 完整直方图（buckets）所在文件；
+/// - 完整直方图自身必须满足 x-histogram 规则（le 严格升序、count 累计不回退）。
+///
+/// 之所以不把 buckets 内联进事件：Evidence Contract 规定 `quality=valid` 必须带
+/// `value`，内联会逼出一套「有直方图就没 value」的特例；而消费方要标量时拿
+/// `value`、要分布时按 `artifact_ref` 取产物，两头都不失真。
+pub fn histogram_to_event(
+    v: &Value,
+    kind: &str,
+    observed_at: &str,
+    artifact_ref: &str,
+) -> Result<Value, String> {
+    let Some(ek) = kind_of(kind) else {
+        return Err(format!("未知 kind：{kind}"));
+    };
+    let summary = histogram_summary(v).map_err(|e| e.to_string())?;
+    let mut event = json!({
+        "schema": SCHEMA_ID,
+        "kind": ek.kind,
+        "observed_at": observed_at,
+        "value": summary.p99,
+        "unit": ek.unit,
+    });
+    if !artifact_ref.is_empty() {
+        event["artifact_ref"] = json!(artifact_ref);
+    }
+    validate_event(&event).map_err(|e| e.to_string())?;
+    Ok(event)
+}
+
+/// 直方图批次 → 线格式事件（观测时刻取当前 UTC）。
+pub fn histogram_to_event_now(v: &Value, kind: &str, artifact_ref: &str) -> Result<Value, String> {
+    histogram_to_event(v, kind, &evidence::now_rfc3339_utc(), artifact_ref)
+}
+
 /// 直方图 → 证据契约记录（value 取 p99 估计，原始直方图由 artifact_ref 指回）。
 pub fn histogram_to_evidence(
     v: &Value,
@@ -337,17 +392,14 @@ pub fn histogram_to_evidence(
     seq: u64,
     artifact_ref: Option<String>,
 ) -> Result<EvidenceRecord, String> {
-    let Some(ek) = kind_of(kind) else {
-        return Err(format!("未知 kind：{kind}"));
-    };
-    let summary = histogram_summary(v).map_err(|e| e.to_string())?;
-    let mut rec = EvidenceRecord::new(&evidence::evidence_id(seq), resource_id, source, ek.kind);
-    rec.value = Some(json!(summary.p99));
-    rec.unit = Some(ek.unit.to_string());
-    rec.quality = Quality::Valid;
-    rec.artifact_ref = artifact_ref;
-    rec.validate().map_err(|e| e.to_string())?;
-    Ok(rec)
+    // 与线格式同一条构造路径：先造批次事件，再转证据（避免两套口径漂移）。
+    let event = histogram_to_event(
+        v,
+        kind,
+        &evidence::now_rfc3339_utc(),
+        artifact_ref.as_deref().unwrap_or(""),
+    )?;
+    event_to_evidence(&event, resource_id, source, seq)
 }
 
 #[cfg(test)]
@@ -435,6 +487,64 @@ mod tests {
     fn histogram_counts_must_not_decrease() {
         let h = json!({"buckets": [{"le": 10, "count": 5}, {"le": 20, "count": 2}]});
         assert_eq!(validate_histogram(&h), Err(EventError::HistogramCountDecreasing));
+    }
+
+    #[test]
+    fn event_identity_is_preferred_when_present() {
+        let mut e = ok_event();
+        e["resource_id"] = json!("res_node_01");
+        e["source"] = json!("manage-agent/ebpf-sensor");
+        let rec = event_to_evidence(&e, "res_local", "system-monitor", 9).unwrap();
+        assert_eq!(rec.resource_id, "res_node_01");
+        assert_eq!(rec.source, "manage-agent/ebpf-sensor");
+        // 没有自带身份时用调用方传入的
+        let rec2 = event_to_evidence(&ok_event(), "res_local", "system-monitor", 9).unwrap();
+        assert_eq!(rec2.resource_id, "res_local");
+        assert_eq!(rec2.source, "system-monitor");
+    }
+
+    #[test]
+    fn histogram_batch_event_carries_p99_and_artifact() {
+        let h = json!({"buckets": [
+            {"le": 10, "count": 5},
+            {"le": 20, "count": 10},
+            {"le": 100, "count": 10}
+        ]});
+        let ev = histogram_to_event(&h, "blockio.latency", "2026-12-12T00:00:00Z", "artifact_hist_001").unwrap();
+        assert_eq!(ev["schema"], SCHEMA_ID);
+        assert_eq!(ev["kind"], "blockio.latency");
+        assert_eq!(ev["unit"], "microseconds");
+        // p99 估计：累计计数首次达到 ceil(10*0.99)=10 的桶上界 = 20
+        assert_eq!(ev["value"], json!(20.0));
+        assert_eq!(ev["artifact_ref"], "artifact_hist_001");
+        assert!(validate_event(&ev).is_ok());
+    }
+
+    #[test]
+    fn histogram_batch_rejects_inline_buckets_in_value() {
+        // 不允许把 buckets 内联进 value（value 必须是数值）
+        let mut ev = ok_event();
+        ev["value"] = json!({"buckets": [{"le": 10, "count": 1}]});
+        assert_eq!(validate_event(&ev), Err(EventError::ValueNotNumber));
+    }
+
+    #[test]
+    fn histogram_evidence_goes_through_batch_event() {
+        let h = json!({"buckets": [{"le": 10, "count": 5}, {"le": 20, "count": 10}]});
+        let rec = histogram_to_evidence(
+            &h,
+            "sched.runqlat",
+            "res_local",
+            "system-monitor",
+            3,
+            Some("artifact_hist_002".to_string()),
+        )
+        .unwrap();
+        assert_eq!(rec.kind, "sched.runqlat");
+        assert_eq!(rec.unit.as_deref(), Some("nanoseconds"));
+        assert_eq!(rec.value, Some(json!(20.0)));
+        assert_eq!(rec.artifact_ref.as_deref(), Some("artifact_hist_002"));
+        assert_eq!(rec.quality, Quality::Valid);
     }
 
     #[test]

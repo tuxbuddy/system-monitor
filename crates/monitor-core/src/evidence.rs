@@ -355,6 +355,11 @@ pub fn rfc3339_utc(unix: u64) -> String {
     )
 }
 
+/// 当前时刻（RFC3339 UTC）。
+pub fn now_rfc3339_utc() -> String {
+    rfc3339_utc(unix_now())
+}
+
 /// RFC3339 UTC → Unix 秒（只接受 `YYYY-MM-DDTHH:MM:SSZ` 形态）。
 pub fn parse_rfc3339_utc(s: &str) -> Option<u64> {
     let b = s.as_bytes();

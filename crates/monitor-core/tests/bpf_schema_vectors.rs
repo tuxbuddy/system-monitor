@@ -99,6 +99,38 @@ fn histogram_cases_follow_contract() {
 }
 
 #[test]
+fn histogram_batch_construction_is_consistent() {
+    let v = load_vectors();
+    let batches = v["histogram_batches"].as_array().expect("histogram_batches 必须是数组");
+    assert!(!batches.is_empty(), "直方图批次样本不能为空");
+    for b in batches {
+        let name = b["name"].as_str().expect("批次要有 name");
+        let kind = b["kind"].as_str().expect("批次要有 kind");
+        let observed_at = b["observed_at"].as_str().expect("批次要有 observed_at");
+        let artifact_ref = b["artifact_ref"].as_str().expect("批次要有 artifact_ref");
+        let expect_value = b["expect_value"].as_f64().expect("批次要有 expect_value");
+        let event = probeschema::histogram_to_event(
+            &b["histogram"],
+            kind,
+            observed_at,
+            artifact_ref,
+        )
+        .unwrap_or_else(|e| panic!("{name} 批次事件构造失败：{e}"));
+        assert_eq!(
+            event["value"].as_f64(),
+            Some(expect_value),
+            "{name} 的代表分位不一致"
+        );
+        assert_eq!(event["artifact_ref"].as_str(), Some(artifact_ref), "{name} 产物引用不一致");
+        assert_eq!(event["unit"].as_str(), b["unit"].as_str(), "{name} 单位不一致");
+        assert!(
+            probeschema::validate_event(&event).is_ok(),
+            "{name} 批次事件必须符合契约"
+        );
+    }
+}
+
+#[test]
 fn valid_events_map_into_evidence_contract() {
     let v = load_vectors();
     let cases = v["event_cases"].as_array().expect("event_cases 必须是数组");
