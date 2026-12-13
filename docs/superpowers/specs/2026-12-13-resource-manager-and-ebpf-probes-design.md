@@ -147,6 +147,11 @@ artifact_ref，x-histogram-batch）：
 
 ## 7. 分期
 
+> **2026-12-14 状态：P1 / P2 / P3 三期全部落地**（#66 / #69 / #75）——
+> 共享契约表 **16 个 kind 全部实现**，P3 的网络域与中断域带**内核计数对账**
+> （tcp_retrans ↔ netstat RetransSegs 严格相等；hardirq ↔ /proc/interrupts；
+> softirq ↔ /proc/softirqs），对账段已进 CI `ebpf-kernel` 门禁。
+
 | 期 | 内容 |
 | --- | --- |
 | P1 骨架 | 探针框架泛化（runqlat 迁入）+ 资源页四段（归因/总览用现有采集即可用）+ 3 个代表 kind（延迟 `blockio.latency` 含 rq 字段降级、计数 `blockio.error`、`memory.oom`）+ 视图模型单测 + 契约段 || P1 骨架 | 探针框架泛化（runqlat 迁入）+ 资源页四段（归因/总览用现有采集即可用）+ 3 个代表 kind（延迟 `blockio.latency` 含 rq 字段降级、计数 `blockio.error`、`memory.oom`）+ 视图模型单测 + 契约段 | ✅ 已交付
