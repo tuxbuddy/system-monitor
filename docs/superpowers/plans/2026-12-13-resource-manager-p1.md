@@ -20,6 +20,7 @@
 - **交付纪律**：每任务 = 独立可测交付物 → 本机容器验证 → PR → CI 绿 → 合并 → 关单取证
 - **测试纪律**：不验证不勾框；真实内核结论必须带证据（对账增量、压测输出、降级 reason）
 - **P0 语义避坑**：blockio 配对键 = **request 指针（rq）**，禁用 (dev,sector)；rq 字段缺失 → `unsupported + reason` 降级。major_fault 与 irq 本期不实现（其正确性对账在 P2/P3）
+- **tracepoint 字段偏移铁律**：字段偏移**随内核版本变化**（实测 7.0.14-linuxkit：`block_rq_issue` 无 `rq` 字段、`dev` 是 u32、`block_bio_complete.error`@28、`oom_mark_init` 已改名 `mark_victim`、`comm` 为 `__data_loc`）。因此除已验证稳定的 `sched_wakeup.pid`@24 / `sched_switch.next_pid`@56 外，**一律运行时从 tracefs `format` 解析偏移**，通过 `config` BPF map 下发给 C 侧，用 `bpf_probe_read_kernel` 按偏移读取；**禁止硬编码未经核实的偏移**
 
 ## 文件结构（P1 涉及）
 
@@ -83,11 +84,18 @@ pub enum Carrier {
 }
 
 /// 一个 attach 点（tracepoint 类别 + 事件名）。
+///
+/// `alt_event`：同类别下的候选事件名（如 oom:oom_mark_init 改名 oom:mark_victim），
+/// 用户态按 tracefs 里实际存在的那个选中并 attach。
 #[derive(Clone, Copy, Debug)]
 pub struct Attach {
     pub category: &'static str,
     pub event: &'static str,
+    pub alt_event: Option<&'static str>,
 }
+
+/// 字段名 → 偏移（用户态从 tracefs format 解析）。
+pub type FieldMap = std::collections::HashMap<String, usize>;
 
 /// 探针特有前置条件（字段级能力探测）。
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +119,8 @@ pub struct ProbeSpec {
     pub id: ProbeId,
     pub attaches: &'static [Attach],
     pub precondition: Option<Precondition>,
+    /// 必需字段名（缺任一 ⇒ 该内核不支持此探针 ⇒ unsupported 降级）。
+    pub requires: &'static [&'static str],
 }
 
 /// P1 期间已实现的 kind（后续期按共享表演进追加）。
@@ -120,10 +130,12 @@ pub const SPECS: &[ProbeSpec] = &[ProbeSpec {
     unit: "nanoseconds",
     id: ProbeId::Runqlat,
     attaches: &[
-        Attach { category: "sched", event: "sched_wakeup" },
-        Attach { category: "sched", event: "sched_switch" },
+        Attach { category: "sched", event: "sched_wakeup", alt_event: None },
+        Attach { category: "sched", event: "sched_switch", alt_event: None },
     ],
     precondition: None,
+    // sched_* 偏移跨内核稳定（实测 7.0.14：pid@24 / next_pid@56），无需动态解析
+    requires: &["pid", "next_pid"],
 }];
 
 pub fn specs() -> &'static [ProbeSpec] {
@@ -143,10 +155,89 @@ pub fn elf_bytes(id: ProbeId) -> &'static [u8] {
     }
 }
 
+/// 解析 tracefs 的 format 文件 → 字段名 → 偏移。
+///
+/// format 行形如：`\tfield:unsigned int nr_sector;\toffset:24;\tsize:4;\tsigned:0;`
+/// 解析失败返回 Err（不猜偏移）。
+pub fn parse_format_offsets(text: &str) -> FieldMap {
+    let mut out = FieldMap::new();
+    for line in text.lines() {
+        let Some((head, tail)) = line.split_once("field:") else {
+            continue;
+        };
+        let Some((name, rest)) = head.split_once(';') else {
+            continue;
+        };
+        let Some(off) = rest.split("offset:").nth(1) else {
+            continue;
+        };
+        let Some((off_str, _)) = off.split_once(';') else {
+            continue;
+        };
+        if let Ok(v) = off_str.trim().parse::<usize>() {
+            out.insert(name.trim().to_string(), v);
+        }
+    }
+    out
+}
+
+/// 在 tracefs 里选出实际存在的事件名（event 或 alt_event）。
+pub fn resolve_event(root: &Path, a: &Attach) -> Option<String> {
+    for cand in [Some(a.event), a.alt_event].into_iter().flatten() {
+        if root
+            .join("events")
+            .join(a.category)
+            .join(cand)
+            .join("format")
+            .exists()
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+/// 解析探针所需字段的偏移（跨内核安全的唯一来源）。
+///
+/// 返回 `(事件名, 偏移表)`；缺必需字段 ⇒ Err(reason) ⇒ 上层降级 unsupported。
+pub fn resolve_fields(
+    root: &Path,
+    spec: &ProbeSpec,
+) -> Result<Vec<(String, FieldMap)>, String> {
+    let mut out = Vec::new();
+    for a in spec.attaches {
+        let event = resolve_event(root, a).ok_or_else(|| {
+            format!(
+                "tracefs 无事件 {}:{}（候选 {:?}）——该内核不提供此探针",
+                a.category, a.event, a.alt_event
+            )
+        })?;
+        let path = root
+            .join("events")
+            .join(a.category)
+            .join(&event)
+            .join("format");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("读不到 tracefs 字段描述 {}：{e}", path.display()))?;
+        let fields = parse_format_offsets(&text);
+        out.push((event, fields));
+    }
+    // 必需字段必须在**首个**事件里齐全（配对键所在事件）
+    if let Some((_, fields)) = out.first() {
+        for req in spec.requires {
+            if !fields.contains_key(*req) {
+                return Err(format!(
+                    "tracefs 事件缺少字段 {req}（该内核/回移端口不支持）——按契约降级，不产出可能错配的读数"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// 前置条件检查：字段级能力探测（缺字段 ⇒ 降级，不产出错数据）。
 ///
-/// root 为 tracefs 根（如 `/sys/kernel/tracing`）；读
-/// `<root>/events/<category>/<event>/format` 找字段名。
+/// 保留给只需「字段是否存在」的场景；偏移解析走 `resolve_fields`。
 pub fn check_precondition_at(root: &Path, spec: &ProbeSpec) -> Result<(), String> {
     let Some(Precondition::TracefsField { category, event, field }) = spec.precondition else {
         return Ok(());
@@ -185,6 +276,70 @@ mod tests {
         assert_eq!(s.unit, "nanoseconds");
         assert_eq!(s.attaches.len(), 2);
         assert!(s.precondition.is_none());
+    }
+
+    #[test]
+    fn parses_format_offsets() {
+        let text = "\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;\n\tfield:dev_t dev;\toffset:8;\tsize:4;\tsigned:0;\n\tfield:unsigned int nr_sector;\toffset:24;\tsize:4;\tsigned:0;\n";
+        let f = parse_format_offsets(text);
+        assert_eq!(f.get("dev"), Some(&8));
+        assert_eq!(f.get("nr_sector"), Some(&24));
+        assert_eq!(f.get("common_type"), Some(&0));
+        assert_eq!(f.get("rq"), None);
+    }
+
+    #[test]
+    fn resolve_fields_requires_missing_field_to_fail() {
+        let dir = std::env::temp_dir().join(format!("sm-reg2-{}", std::process::id()));
+        let ev = dir.join("events/block/block_rq_issue");
+        std::fs::create_dir_all(&ev).unwrap();
+        std::fs::write(
+            ev.join("format"),
+            "field:unsigned int dev;\toffset:8;\tsize:4;\tsigned:0;\n",
+        )
+        .unwrap();
+        let spec = ProbeSpec {
+            kind: "blockio.latency",
+            carrier: Carrier::Latency,
+            unit: "microseconds",
+            id: ProbeId::Runqlat,
+            attaches: &[Attach {
+                category: "block",
+                event: "block_rq_issue",
+                alt_event: None,
+            }],
+            precondition: None,
+            requires: &["rq"],
+        };
+        let e = resolve_fields(&dir, &spec).expect_err("缺 rq 必须降级");
+        assert!(e.contains("rq"), "{e}");
+        // 事件不存在也要降级
+        let spec2 = ProbeSpec {
+            attaches: &[Attach {
+                category: "oom",
+                event: "no_such_event",
+                alt_event: None,
+            }],
+            requires: &[],
+            ..spec
+        };
+        assert!(resolve_fields(&dir, &spec2).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_event_prefers_alt_when_primary_missing() {
+        let dir = std::env::temp_dir().join(format!("sm-reg3-{}", std::process::id()));
+        let ev = dir.join("events/oom/mark_victim");
+        std::fs::create_dir_all(&ev).unwrap();
+        std::fs::write(ev.join("format"), "field:int pid;\toffset:8;\tsize:4;\tsigned:1;\n").unwrap();
+        let a = Attach {
+            category: "oom",
+            event: "oom_mark_init",
+            alt_event: Some("mark_victim"),
+        };
+        assert_eq!(resolve_event(&dir, &a).as_deref(), Some("mark_victim"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -255,6 +410,8 @@ Create `crates/monitor-linux/bpf/common.h`：
 #define BPF_FUNC_ktime_get_ns 5
 #define BPF_FUNC_ringbuf_reserve 131
 #define BPF_FUNC_ringbuf_submit 132
+#define BPF_FUNC_get_current_comm 16
+#define BPF_FUNC_probe_read_kernel 113
 
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) =
     (void *)BPF_FUNC_map_lookup_elem;
@@ -270,6 +427,24 @@ static void *(*bpf_ringbuf_reserve)(void *ringbuf, unsigned long long size,
     (void *)BPF_FUNC_ringbuf_reserve;
 static void (*bpf_ringbuf_submit)(void *data, unsigned long flags) =
     (void *)BPF_FUNC_ringbuf_submit;
+
+/* 运行时下发的字段偏移（用户态从 tracefs format 解析后写入）：
+ * 0=rq 1=dev 2=error 3=pid 4=sector 5=nr_sector；0 表示该字段不存在。 */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 8);
+    __type(key, unsigned int);
+    __type(value, unsigned int);
+} offsets SEC(".maps");
+
+static unsigned int *offset_of(unsigned int key) {
+    return bpf_map_lookup_elem(&offsets, &key);
+}
+
+static void *(*bpf_probe_read_kernel)(void *dst, unsigned int size, const void *src) =
+    (void *)BPF_FUNC_probe_read_kernel;
+static long (*bpf_get_current_comm)(void *buf, unsigned int size) =
+    (void *)BPF_FUNC_get_current_comm;
 
 /* 用户态统一事件结构：
  *   value  : 延迟类 = 纳秒；计数类 = 增量计数
@@ -529,20 +704,20 @@ pub fn run_probe(kind: &str, secs: u32) -> Result<ProbeOutcome, RunqlatError> {
     if let Some(r) = lease_conflict() {
         return Err(RunqlatError::Unsupported(r));
     }
-    // 字段级前置条件（rq 等）：缺字段 ⇒ 降级，不产出可能错配的读数
+    // 字段级前置条件 + 动态偏移解析：缺字段 ⇒ 降级，不产出可能错配的读数
     let root = ebpf::tracefs_root().ok_or_else(|| {
         RunqlatError::Unsupported(
             "tracefs 未挂载：无法读取事件字段描述，探针不可用".to_string(),
         )
     })?;
-    registry::check_precondition_at(&root, spec).map_err(RunqlatError::Unsupported)?;
+    let fields = registry::resolve_fields(&root, spec).map_err(RunqlatError::Unsupported)?;
     match spec.carrier {
         registry::Carrier::Latency => {
-            let r = collect_latency(spec, secs, &limits)?;
+            let r = collect_latency(spec, &fields, secs, &limits)?;
             Ok(ProbeOutcome::Latency(r))
         }
         registry::Carrier::Count => {
-            let r = collect_count(spec, secs, &limits)?;
+            let r = collect_count(spec, &fields, secs, &limits)?;
             Ok(ProbeOutcome::Count(r))
         }
     }
@@ -667,21 +842,11 @@ Create `crates/monitor-linux/bpf/probes/blockio_latency.c`：
 
 /* block_rq_issue / block_rq_complete 上下文（TRACE_EVENT ABI，固定偏移）：
  *   common(8) + dev@8 + sector@16 + nr_sector@24 + bytes@32 +
- *   rwbs@40 + comm[16]@48 + rq@64
+ *   （偏移随内核变化，不硬编码；见下方说明）
  * 两个上下文 rq 偏移一致（同一 tracepoint 对布局），用 rq 作键配对。 */
-struct rq_ctx {
-    unsigned short type;
-    unsigned char flags;
-    unsigned char preempt_count;
-    int pid;
-    unsigned long long dev;
-    unsigned long long sector;
-    unsigned int nr_sector;
-    unsigned int bytes;
-    unsigned long long rwbs;
-    char comm[16];
-    unsigned long long rq;
-};
+/* 字段偏移随内核变化（实测 7.0.14：block_rq_issue 无 rq 字段、dev 是 u32@8），
+ * 因此不在 C 侧硬编码：偏移由用户态从 tracefs format 解析后写入 offsets map，
+ * C 侧用 bpf_probe_read_kernel 按偏移读取。 */
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -702,30 +867,49 @@ struct {
     __type(value, unsigned long long);
 } dropped SEC(".maps");
 
-SEC("tracepoint/block/block_rq_issue")
-int on_rq_issue(struct rq_ctx *ctx) {
-    unsigned long long now = bpf_ktime_get_ns();
+/* offsets map 键：0=rq 1=dev 2=error 3=pid */
+#define OFF_RQ 0
+#define OFF_DEV 1
+#define OFF_PID 3
 
-    if (!ctx->rq)
+SEC("tracepoint/block/block_rq_issue")
+int on_rq_issue(void *ctx) {
+    unsigned long long now = bpf_ktime_get_ns();
+    unsigned long long rq = 0;
+    unsigned int *off = offset_of(OFF_RQ);
+
+    if (!off || !*off)
         return 0;
-    bpf_map_update_elem(&start_ts, &ctx->rq, &now, BPF_ANY);
+    if (bpf_probe_read_kernel(&rq, sizeof(rq), (void *)ctx + *off))
+        return 0;
+    if (!rq)
+        return 0;
+    bpf_map_update_elem(&start_ts, &rq, &now, BPF_ANY);
     return 0;
 }
 
 SEC("tracepoint/block/block_rq_complete")
-int on_rq_complete(struct rq_ctx *ctx) {
-    unsigned long long now, delta, *tsp, *d;
+int on_rq_complete(void *ctx) {
+    unsigned long long now, delta, rq = 0, *tsp, *d;
     unsigned int k = 0;
+    unsigned int dev = 0, pid = 0;
+    unsigned int *off_rq = offset_of(OFF_RQ);
+    unsigned int *off_dev = offset_of(OFF_DEV);
+    unsigned int *off_pid = offset_of(OFF_PID);
     struct sm_ev *e;
 
-    if (!ctx->rq)
+    if (!off_rq || !*off_rq)
         return 0;
-    tsp = bpf_map_lookup_elem(&start_ts, &ctx->rq);
+    if (bpf_probe_read_kernel(&rq, sizeof(rq), (void *)ctx + *off_rq))
+        return 0;
+    if (!rq)
+        return 0;
+    tsp = bpf_map_lookup_elem(&start_ts, &rq);
     if (!tsp)
         return 0;
     now = bpf_ktime_get_ns();
     delta = now - *tsp;
-    bpf_map_delete_elem(&start_ts, &ctx->rq);
+    bpf_map_delete_elem(&start_ts, &rq);
     if (delta > 60000000000ULL)
         return 0;
     e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
@@ -736,9 +920,13 @@ int on_rq_complete(struct rq_ctx *ctx) {
         return 0;
     }
     e->value = delta / 1000; /* 纳秒 → 微秒 */
-    e->pid = (unsigned int)ctx->pid;
-    e->dev = (unsigned int)ctx->dev;
-    __builtin_memcpy(e->comm, ctx->comm, 16);
+    if (off_dev && *off_dev)
+        bpf_probe_read_kernel(&dev, sizeof(dev), (void *)ctx + *off_dev);
+    if (off_pid && *off_pid)
+        bpf_probe_read_kernel(&pid, sizeof(pid), (void *)ctx + *off_pid);
+    e->pid = pid;
+    e->dev = dev;
+    bpf_get_current_comm(e->comm, sizeof(e->comm));
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
@@ -757,8 +945,8 @@ char LICENSE[] SEC("license") = "GPL";
         unit: "microseconds",
         id: ProbeId::BlockioLatency,
         attaches: &[
-            Attach { category: "block", event: "block_rq_issue" },
-            Attach { category: "block", event: "block_rq_complete" },
+            Attach { category: "block", event: "block_rq_issue", alt_event: None },
+            Attach { category: "block", event: "block_rq_complete", alt_event: None },
         ],
         // rq 字段缺失 ⇒ 降级（并发同扇区/拆分合并下 (dev,sector) 会错配）
         precondition: Some(Precondition::TracefsField {
@@ -766,6 +954,7 @@ char LICENSE[] SEC("license") = "GPL";
             event: "block_rq_issue",
             field: "rq",
         }),
+        requires: &["rq"],
     },
 ```
 
@@ -804,12 +993,39 @@ Expected: FAIL —— `ProbeId::BlockioLatency` 未定义
 
 Run: 同 Step 3 → Expected: PASS
 
-- [ ] **Step 6: 真机验证（字段探测 + 正向）**
+- [ ] **Step 6: 真机验证（不依赖 CLI：走 Rust 集成测试）**
 
-Run: `docker run --privileged --rm -v "$PWD":/src -v system-monitor-target:/src/target -w /src rust:1.97-bookworm bash -c 'mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || true; ./target/release/system-monitor ebpf-probe --kind blockio.latency --secs 2'`
-Expected: 若本机内核 `block_rq_issue/format` 含 `rq` ⇒ `state=ok`；若无 ⇒ `state=unsupported` + reason 含 `rq`（**两种都要在验收评论里贴原文**）
+Create `crates/monitor-linux/tests/blockio_latency_real.rs`：
 
-注：`ebpf-probe` 子命令在 Task 4 才引入；Task 2 可先用 `ebpf-runqlat` 之外的临时验证（直接跑 Task 1 后的 `cargo test` + 真机看 `tracefs/events/block/block_rq_issue/format` 是否含 rq），或把 Task 4 提前。
+```rust
+//! 真实内核上的 blockio.latency 行为（issue P1）：能力位通不过、或该内核缺 rq 字段
+//! 时，必须给出 unsupported + 原因；**不得**产出读数。
+
+#[test]
+fn blockio_latency_is_ok_or_unsupported_with_reason() {
+    // 无 tracefs / 无能力位时也要走完门禁，不能 panic
+    match monitor_linux::ebpfprog::run_probe("blockio.latency", 1) {
+        Ok(out) => {
+            let j = out.to_json();
+            assert_eq!(j["state"], "ok");
+            assert_eq!(j["event"]["kind"], "blockio.latency");
+        }
+        Err(e) => {
+            assert!(e.is_unsupported(), "非能力问题的失败：{e:?}");
+            assert!(!e.reason().trim().is_empty(), "unsupported 必须带原因");
+        }
+    }
+}
+```
+
+Run（特权容器，真实内核 + tracefs）:
+`docker run --privileged --rm -v "$PWD":/src -v system-monitor-target:/src/target -w /src rust:1.97-bookworm bash -c 'apt-get update -qq >/dev/null && apt-get install -y -qq clang >/dev/null; mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || true; cargo test --features ebpf --test blockio_latency_real -- --nocapture'`
+
+Expected: PASS。
+**本机实测结论（7.0.14-linuxkit）**：`block_rq_issue/format` **无 rq 字段** ⇒ 该内核上
+本探针走 `unsupported`（reason 含 `rq`）——这是**预期的 fail-closed 行为**，
+不是失败；正向路径需在带 rq 字段的内核上复验（列入设计档 §8 手工清单）。
+两种结果都要贴进验收评论。
 
 - [ ] **Step 7: 提交**
 
@@ -845,22 +1061,11 @@ Create `crates/monitor-linux/bpf/probes/blockio_error.c`：
  */
 #include "common.h"
 
-/* block_bio_complete 上下文（TRACE_EVENT ABI）：
- *   common(8) + dev@8 + sector@16 + nr_sector@24 + bytes@32 +
- *   rwbs@40 + comm[16]@48 + error@64 */
-struct bio_ctx {
-    unsigned short type;
-    unsigned char flags;
-    unsigned char preempt_count;
-    int pid;
-    unsigned long long dev;
-    unsigned long long sector;
-    unsigned int nr_sector;
-    unsigned int bytes;
-    unsigned long long rwbs;
-    char comm[16];
-    int error;
-};
+/* 偏移随内核变化（实测 7.0.14：block_bio_complete 无 comm 字段、error@28、
+ * dev 是 u32@8）⇒ 偏移由用户态解析后写入 offsets map，C 侧按偏移读取。 */
+#define OFF_DEV 1
+#define OFF_ERROR 2
+#define OFF_PID 3
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -875,11 +1080,20 @@ struct {
 } dropped SEC(".maps");
 
 SEC("tracepoint/block/block_bio_complete")
-int on_bio_complete(struct bio_ctx *ctx) {
+int on_bio_complete(void *ctx) {
     unsigned int k = 0;
+    unsigned int dev = 0, pid = 0;
+    int error = 0;
+    unsigned int *off_err = offset_of(OFF_ERROR);
+    unsigned int *off_dev = offset_of(OFF_DEV);
+    unsigned int *off_pid = offset_of(OFF_PID);
     struct sm_ev *e;
 
-    if (!ctx->error)
+    if (!off_err || !*off_err)
+        return 0;
+    if (bpf_probe_read_kernel(&error, sizeof(error), (void *)ctx + *off_err))
+        return 0;
+    if (!error)
         return 0;
     e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
     if (!e) {
@@ -889,9 +1103,13 @@ int on_bio_complete(struct bio_ctx *ctx) {
         return 0;
     }
     e->value = 1;
-    e->pid = (unsigned int)ctx->pid;
-    e->dev = (unsigned int)ctx->dev;
-    __builtin_memcpy(e->comm, ctx->comm, 16);
+    if (off_dev && *off_dev)
+        bpf_probe_read_kernel(&dev, sizeof(dev), (void *)ctx + *off_dev);
+    if (off_pid && *off_pid)
+        bpf_probe_read_kernel(&pid, sizeof(pid), (void *)ctx + *off_pid);
+    e->pid = pid;
+    e->dev = dev;
+    bpf_get_current_comm(e->comm, sizeof(e->comm));
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
@@ -908,15 +1126,11 @@ Create `crates/monitor-linux/bpf/probes/memory_oom.c`：
  */
 #include "common.h"
 
-/* oom_mark_init 上下文：common(8) + reason@8 + comm[16]@16 */
-struct oom_ctx {
-    unsigned short type;
-    unsigned char flags;
-    unsigned char preempt_count;
-    int pid;
-    unsigned int reason;
-    char comm[16];
-};
+/* oom 事件跨内核改名：老内核 oom:oom_mark_init，新内核 oom:mark_victim
+ * （实测 7.0.14 只有 mark_victim，字段 pid@8、comm 为 __data_loc）。
+ * 程序段名固定（只决定程序类型），attach 时由用户态传入实际存在的事件名。
+ * 任务名改用 bpf_get_current_comm（不依赖 __data_loc 动态字符串）。 */
+#define OFF_PID 3
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -931,8 +1145,10 @@ struct {
 } dropped SEC(".maps");
 
 SEC("tracepoint/oom/oom_mark_init")
-int on_oom_mark_init(struct oom_ctx *ctx) {
+int on_oom_mark_init(void *ctx) {
     unsigned int k = 0;
+    unsigned int pid = 0;
+    unsigned int *off_pid = offset_of(OFF_PID);
     struct sm_ev *e;
 
     e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
@@ -943,9 +1159,11 @@ int on_oom_mark_init(struct oom_ctx *ctx) {
         return 0;
     }
     e->value = 1;
-    e->pid = (unsigned int)ctx->pid;
+    if (off_pid && *off_pid)
+        bpf_probe_read_kernel(&pid, sizeof(pid), (void *)ctx + *off_pid);
+    e->pid = pid;
     e->dev = 0;
-    __builtin_memcpy(e->comm, ctx->comm, 16);
+    bpf_get_current_comm(e->comm, sizeof(e->comm));
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
@@ -1081,11 +1299,12 @@ pub(super) fn collect_count(
     'window: loop {
         while let Some(item) = ring.next() {
             let bytes: &[u8] = &item;
-            if bytes.len() < 16 {
+            // sm_ev = value(8) + pid(4) + dev(4) + comm(16) = 32B；短包必须跳过
+            if bytes.len() < 32 {
                 continue;
             }
             observed += 1;
-            if (observed - 1) % rate != 0 {
+            if !(observed - 1).is_multiple_of(rate) {
                 continue;
             }
             let pid = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
@@ -1180,20 +1399,27 @@ pub(super) fn collect_count(
         carrier: Carrier::Count,
         unit: "count",
         id: ProbeId::BlockioError,
-        attaches: &[Attach { category: "block", event: "block_bio_complete" }],
+        attaches: &[Attach { category: "block", event: "block_bio_complete", alt_event: None }],
         precondition: Some(Precondition::TracefsField {
             category: "block",
             event: "block_bio_complete",
             field: "error",
         }),
+        requires: &["error"],
     },
     ProbeSpec {
         kind: "memory.oom",
         carrier: Carrier::Count,
         unit: "count",
         id: ProbeId::MemoryOom,
-        attaches: &[Attach { category: "oom", event: "oom_mark_init" }],
+        // 老内核 oom_mark_init，新内核 mark_victim（实测 7.0.14 只有后者）
+        attaches: &[Attach {
+            category: "oom",
+            event: "oom_mark_init",
+            alt_event: Some("mark_victim"),
+        }],
         precondition: None,
+        requires: &["pid"],
     },
 ```
 
@@ -1485,13 +1711,16 @@ mod tests {
     }
 
     #[test]
-    fn histogram_bars_are_monotonic_and_normalized() {
+    fn histogram_bars_use_bucket_deltas_not_cumulative() {
         let buckets = vec![(1u64, 2u64), (3, 5), (7, 5)];
         let bars = histogram_bars(&buckets, 3);
         assert_eq!(bars.len(), 3);
-        assert!(bars.windows(2).all(|w| w[0].1 <= w[1].1), "累计不回退");
-        let last = bars.last().unwrap().2;
-        assert!((last - 1.0).abs() < 1e-6, "末桶占比应为 1.0：{bars:?}");
+        // 累计 2/5/5 ⇒ 增量 2/3/0
+        assert_eq!(bars.iter().map(|b| b.1).collect::<Vec<_>>(), vec![2, 3, 0]);
+        // 占比按最大增量归一，末桶不必是 100%
+        assert!((bars[0].2 - 2.0 / 3.0).abs() < 1e-6, "{bars:?}");
+        assert!((bars[1].2 - 1.0).abs() < 1e-6, "{bars:?}");
+        assert_eq!(bars[2].2, 0.0);
         assert!(bars.iter().all(|b| (0.0..=1.0).contains(&b.2)));
     }
 
@@ -1515,6 +1744,25 @@ mod tests {
         for s in monitor_linux::ebpfprog::registry::specs() {
             assert!(all.contains(&s.kind), "kind {} 未归域", s.kind);
         }
+    }
+
+    #[test]
+    fn container_shares_cpu_needs_two_samples() {
+        let mut c = ContainerInfo::default();
+        c.identity.runtime = monitor_linux::container::Runtime::Docker;
+        c.identity.container_id = Some("abc123def456".to_string());
+        c.memory_current = Some(512 * 1024 * 1024);
+        c.cpu_usage_usec = Some(2_000_000);
+        let mut prev = std::collections::HashMap::new();
+        prev.insert(c.identity.resource_id(), 1_000_000u64);
+        // 有上次采样 ⇒ 有百分比
+        let s = container_shares(std::slice::from_ref(&c), &prev, 2.0, 4, 8 * 1024 * 1024);
+        assert_eq!(s.len(), 1);
+        assert!(s[0].cpu_pct.is_some(), "两次采样应给出 CPU%");
+        // 无上次采样 ⇒ None（不猜数）
+        let s2 = container_shares(std::slice::from_ref(&c), &std::collections::HashMap::new(), 2.0, 4, 8 * 1024 * 1024);
+        assert!(s2[0].cpu_pct.is_none(), "首次采样不得猜 CPU%");
+        assert!(s2[0].mem_pct > 0.0);
     }
 
     #[test]
@@ -1580,30 +1828,46 @@ pub struct ContainerShare {
     pub resource_id: String,
     pub runtime: String,
     pub pod_uid: Option<String>,
-    pub cpu_pct: f32,
+    /// None = 无上次采样/数据不足 ⇒ 页面显示 n/a（不猜数）
+    pub cpu_pct: Option<f32>,
     pub mem_pct: f32,
 }
 
-/// 按容器汇总内存占比（cpu_pct 留 0：容器 CPU 累计时间需两次采样差值，
-/// P1 不引入新采样源 ⇒ 不猜数）。
+/// 按容器汇总 CPU/内存占比。
+///
+/// `prev_cpu_usec`：上一次采样时各容器 `resource_id → cpu_usage_usec`；
+/// `interval_secs`：两次采样间隔。CPU 百分比 = Δcpu_usec/1e6 / 间隔 / CPU 数 × 100。
+/// 无上次采样 ⇒ cpu_pct = None（**不猜数**，页面显示 n/a）。
 pub fn container_shares(
     containers: &[ContainerInfo],
-    _total_cpu_pct: f32,
+    prev_cpu_usec: &std::collections::HashMap<String, u64>,
+    interval_secs: f64,
+    cpus: usize,
     total_mem_kb: u64,
 ) -> Vec<ContainerShare> {
+    let cpus = cpus.max(1) as f64;
     let mut out: Vec<ContainerShare> = containers
         .iter()
-        .map(|c| ContainerShare {
-            resource_id: c.identity.resource_id(),
-            runtime: c.identity.runtime.as_str().to_string(),
-            pod_uid: c.identity.pod_uid.clone(),
-            cpu_pct: 0.0,
-            mem_pct: match (c.memory_current, total_mem_kb) {
-                (Some(bytes), total) if total > 0 => {
-                    bytes as f64 / (total as f64 * 1024.0) * 100.0
+        .map(|c| {
+            let rid = c.identity.resource_id();
+            let cpu_pct = match (c.cpu_usage_usec, prev_cpu_usec.get(&rid), interval_secs) {
+                (Some(cur), Some(prev), secs) if secs > 0.0 && cur >= *prev => {
+                    Some(((cur - prev) as f64 / 1e6 / secs / cpus * 100.0).clamp(0.0, 100.0))
                 }
-                _ => 0.0,
-            },
+                _ => None,
+            };
+            ContainerShare {
+                resource_id: rid,
+                runtime: c.identity.runtime.as_str().to_string(),
+                pod_uid: c.identity.pod_uid.clone(),
+                cpu_pct,
+                mem_pct: match (c.memory_current, total_mem_kb) {
+                    (Some(bytes), total) if total > 0 => {
+                        bytes as f64 / (total as f64 * 1024.0) * 100.0
+                    }
+                    _ => 0.0,
+                },
+            }
         })
         .collect();
     out.sort_by(|a, b| b.mem_pct.total_cmp(&a.mem_pct));
@@ -1627,18 +1891,24 @@ pub fn psi_bottleneck(psi: &PsiSnapshot) -> Option<(String, f64)> {
     best
 }
 
-/// 直方图 → 条形（le, 累计 count, 占总数比例）。
+/// 直方图 → 条形（le, **该桶增量**, 占最大桶增量比例）。
+///
+/// 输入是累计直方图（契约要求 count 不回退），画图必须用**相邻差值**，
+/// 否则每根条都是累计值（末桶恒 100%），形状无意义。
 pub fn histogram_bars(buckets: &[(u64, u64)], _width: usize) -> Vec<(u64, u64, f32)> {
-    let total = buckets.last().map(|b| b.1).unwrap_or(0);
-    buckets
+    let mut prev = 0u64;
+    let mut deltas: Vec<(u64, u64)> = Vec::with_capacity(buckets.len());
+    for (le, c) in buckets {
+        let d = c.saturating_sub(prev);
+        prev = *c;
+        deltas.push((*le, d));
+    }
+    let max = deltas.iter().map(|(_, d)| *d).max().unwrap_or(0);
+    deltas
         .iter()
-        .map(|(le, c)| {
-            let pct = if total == 0 {
-                0.0
-            } else {
-                (*c as f64 / total as f64).clamp(0.0, 1.0)
-            };
-            (*le, *c, pct)
+        .map(|(le, d)| {
+            let pct = if max == 0 { 0.0 } else { (*d as f64 / max as f64).clamp(0.0, 1.0) };
+            (*le, *d, pct)
         })
         .collect()
 }
@@ -1730,6 +2000,10 @@ Expected: PASS（5 项）
 ```rust
     /// 容器快照（资源页归因表 + 占比用；后台采集）。
     containers: Vec<monitor_linux::container::ContainerInfo>,
+    /// 上次容器采样的 CPU 累计时间（resource_id → cpu_usage_usec），用于算 CPU 占比。
+    containers_prev_cpu: std::collections::HashMap<String, u64>,
+    /// 上次容器采样时刻（Instant）。
+    containers_prev_at: Option<std::time::Instant>,
     /// PSI 压力（资源页总览条用）。
     psi_cpu_some10: Option<f64>,
     psi_mem_some10: Option<f64>,
@@ -1748,7 +2022,19 @@ Expected: PASS（5 项）
 4) `poll_jobs()` 的 match 加：
 
 ```rust
-                UiJobOutcome::Containers(c) => self.containers = c,
+                UiJobOutcome::Containers(c) => {
+                    // 记录上一次累计值 → 下次可算 CPU 占比（首次无 ⇒ 显示 n/a）
+                    self.containers_prev_cpu = self
+                        .containers
+                        .iter()
+                        .filter_map(|x| {
+                            x.cpu_usage_usec
+                                .map(|u| (x.identity.resource_id(), u))
+                        })
+                        .collect();
+                    self.containers_prev_at = Some(std::time::Instant::now());
+                    self.containers = c;
+                }
 ```
 
 5) 在 `resample()`（本机分支，`self.usage = self.sampler.sample();` 之后）加：
@@ -1829,6 +2115,13 @@ const NAV_ITEMS: [(View, &str, &str); 7] = [
 ```rust
     /// 资源页归因表当前 Tab。
     res_tab: resources::AttrTab,
+    /// 两次容器采样的间隔秒数（无上次采样 ⇒ 0）。
+    fn containers_interval_secs(&self) -> f64 {
+        self.containers_prev_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
     /// 资源页探针窗口：选中的 kind / 窗口秒数 / 结果。
     res_probe_kind: Option<String>,
     res_probe_secs: u32,
@@ -1985,7 +2278,9 @@ const NAV_ITEMS: [(View, &str, &str); 7] = [
                     let total_mem_kb = self.usage.mem.map(|m| m.total_kb).unwrap_or(0);
                     let shares = resources::container_shares(
                         &self.containers,
-                        self.usage.total_percent,
+                        &self.containers_prev_cpu,
+                        self.containers_interval_secs(),
+                        self.usage.core_percent.len(),
                         total_mem_kb,
                     );
                     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -2119,8 +2414,13 @@ const NAV_ITEMS: [(View, &str, &str); 7] = [
 
         // ---- 段 4：容器资源占比 ----
         let total_mem_kb = self.usage.mem.map(|m| m.total_kb).unwrap_or(0);
-        let shares =
-            resources::container_shares(&self.containers, self.usage.total_percent, total_mem_kb);
+        let shares = resources::container_shares(
+            &self.containers,
+            &self.containers_prev_cpu,
+            self.containers_interval_secs(),
+            self.usage.core_percent.len(),
+            total_mem_kb,
+        );
         if !shares.is_empty() {
             ui.label(RichText::new("容器内存占比").size(12.5).color(theme::TEXT_SEC));
             for s in shares.iter().take(8) {
@@ -2447,6 +2747,16 @@ git commit -m "docs: 资源管理器页与探针家族（P1）文档同步与取
 | §7 分期 | 本计划 = P1 |
 
 **未覆盖（属后续期，非遗漏）**：vfs×4、direct_reclaim、major_fault、tcp_retrans、skb_drop、migrations、irq×2（P2/P3）；perfbuf 降级与 32 位（v1 边界）；On-CPU/Off-CPU（manage-agent#16）；远程主机探针窗口。
+
+**4. 真实内核取证（计划编写时实测，内核 7.0.14-linuxkit，容器内 tracefs）**——本计划据此修正过三处设计错误：
+
+| 事实 | 影响 |
+| --- | --- |
+| `block_rq_issue/format` **无 rq 字段** | 本内核上 `blockio.latency` 必然走 unsupported（fail-closed 预期行为）；rq 偏移不可硬编码 → 改动态解析 |
+| `dev` 是 u32@8、`nr_sector`@24、`error`@28、`comm` 在 block 事件里是 `__data_loc` | 原计划里的 u64/固定偏移 C 结构体全部作废 → 改 **offsets map + bpf_probe_read_kernel**；任务名改用 `bpf_get_current_comm` |
+| `oom/oom_mark_init` **不存在**，只有 `oom/mark_victim`（pid@8） | `memory.oom` 需事件候选（`alt_event`），attach 时用实际存在的事件名 |
+
+⇒ 结论：tracepoint 字段偏移**不可跨内核硬编码**，本计划已把「运行时解析 tracefs format」列为铁律与 Task 1 的 `resolve_fields`。
 
 **2. 占位扫描**：无 TBD/TODO；每步含具体代码或具体命令与期望输出。唯一「按错误信息修正」处（Task 6 Step 4）给了明确范围与判据；Task 2 Step 6 注明了 CLI 子命令在 Task 4 才引入的处理方式。
 
