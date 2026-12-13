@@ -73,6 +73,50 @@ fn print_help() {
     );
 }
 
+/// 按需运行 sched.runqlat eBPF 探针（#53/#61 的固定 kind 入口）。
+///
+/// 用法：system-monitor ebpf-runqlat [--secs N]（N 为限时窗口秒数，受 SM_EBPF_MAX_SECS 约束）
+fn ebpf_runqlat(argv: &[String]) {
+    let mut secs: u32 = 5;
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--secs" if i + 1 < argv.len() => {
+                i += 1;
+                match argv[i].parse::<u32>() {
+                    Ok(v) => secs = v,
+                    Err(_) => {
+                        eprintln!("--secs 必须是正整数");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "-h" | "--help" => {
+                println!(
+                    "用法：system-monitor ebpf-runqlat [--secs N]\n\
+                     N 为限时窗口秒数（受 SM_EBPF_MAX_SECS 预算约束）；输出单行 JSON"
+                );
+                return;
+            }
+            other => {
+                eprintln!("未知参数：{other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    match monitor_linux::ebpfprog::run_runqlat(secs) {
+        Ok(r) => println!("{}", r.to_json()),
+        Err(e) if e.is_unsupported() => {
+            println!("{}", serde_json::json!({"state": "unsupported", "reason": e.reason()}));
+        }
+        Err(e) => {
+            println!("{}", serde_json::json!({"state": "error", "reason": e.reason()}));
+            std::process::exit(1);
+        }
+    }
+}
+
 /// 按 kind 运行探针：system-monitor ebpf-probe --kind <k> [--secs N]
 ///
 /// kind 取自共享事件契约表（sched.runqlat / blockio.latency / blockio.error /

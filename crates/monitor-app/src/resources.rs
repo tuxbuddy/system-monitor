@@ -69,9 +69,9 @@ pub fn container_shares(
         .map(|c| {
             let rid = c.identity.resource_id();
             let cpu_pct = match (c.cpu_usage_usec, prev_cpu_usec.get(&rid), interval_secs) {
-                (Some(cur), Some(prev), secs) if secs > 0.0 && cur >= *prev => {
-                    Some(((cur - prev) as f64 / 1e6 / secs / cpus * 100.0).clamp(0.0, 100.0))
-                }
+                (Some(cur), Some(prev), secs) if secs > 0.0 && cur >= *prev => Some(
+                    (((cur - prev) as f64 / 1e6 / secs / cpus * 100.0).clamp(0.0, 100.0)) as f32,
+                ),
                 _ => None,
             };
             ContainerShare {
@@ -81,7 +81,7 @@ pub fn container_shares(
                 cpu_pct,
                 mem_pct: match (c.memory_current, total_mem_kb) {
                     (Some(bytes), total) if total > 0 => {
-                        bytes as f64 / (total as f64 * 1024.0) * 100.0
+                        (bytes as f64 / (total as f64 * 1024.0) * 100.0) as f32
                     }
                     _ => 0.0,
                 },
@@ -93,8 +93,8 @@ pub fn container_shares(
 }
 
 /// PSI 瓶颈：some.avg10 最高者。
-pub fn psi_bottleneck(psi: &PsiSnapshot) -> Option<(String, f64)> {
-    let mut best: Option<(String, f64)> = None;
+pub fn psi_bottleneck(psi: &PsiSnapshot) -> Option<(String, f32)> {
+    let mut best: Option<(String, f32)> = None;
     for (name, res) in [("cpu", psi.cpu), ("memory", psi.memory), ("io", psi.io)] {
         let Some(r) = res else { continue };
         let v = r.some.avg10;
@@ -125,10 +125,10 @@ pub fn histogram_bars(buckets: &[(u64, u64)], _width: usize) -> Vec<(u64, u64, f
     deltas
         .iter()
         .map(|(le, d)| {
-            let pct = if max == 0 {
+            let pct: f32 = if max == 0 {
                 0.0
             } else {
-                (*d as f64 / max as f64).clamp(0.0, 1.0)
+                ((*d as f64 / max as f64).clamp(0.0, 1.0)) as f32
             };
             (*le, *d, pct)
         })
@@ -210,26 +210,24 @@ pub fn group_rows(groups: &[GroupState]) -> Vec<(String, Option<u32>, usize, u32
 mod tests {
     use super::*;
 
+    fn proc(pid: i32, comm: &str, cpu: f32) -> ProcUsage {
+        ProcUsage {
+            pid,
+            ppid: 0,
+            uid: 0,
+            comm: comm.to_string(),
+            user: "u".to_string(),
+            cpu_percent: cpu,
+            nice: 0,
+            state: 'S',
+            rss_kb: 100,
+            mem_percent: 1.0,
+        }
+    }
+
     #[test]
     fn sort_processes_by_cpu_desc() {
-        let procs = vec![
-            ProcUsage {
-                pid: 1,
-                comm: "a".into(),
-                cpu_percent: 1.0,
-                mem_percent: 1.0,
-                rss_kb: 100,
-                ..Default::default()
-            },
-            ProcUsage {
-                pid: 2,
-                comm: "b".into(),
-                cpu_percent: 9.0,
-                mem_percent: 1.0,
-                rss_kb: 100,
-                ..Default::default()
-            },
-        ];
+        let procs = vec![proc(1, "a", 1.0), proc(2, "b", 9.0)];
         let idx = sort_processes(&procs, SortKey::Cpu, true);
         assert_eq!(idx, vec![1, 0]);
         let idx = sort_processes(&procs, SortKey::Cpu, false);

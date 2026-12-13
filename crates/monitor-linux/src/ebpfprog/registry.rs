@@ -285,7 +285,8 @@ mod tests {
     #[test]
     fn spec_for_known_and_unknown() {
         assert!(spec_for("sched.runqlat").is_some());
-        assert!(spec_for("blockio.latency").is_none());
+        assert!(spec_for("blockio.latency").is_some());
+        assert!(spec_for("no.such.kind").is_none());
         assert!(spec_for("").is_none());
     }
 
