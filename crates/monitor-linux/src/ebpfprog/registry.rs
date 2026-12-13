@@ -224,6 +224,7 @@ pub const SPECS: &[ProbeSpec] = &[ProbeSpec {
     carrier: Carrier::Latency,
     unit: "microseconds",
     id: ProbeId::VfsFsync,
+    // fsync 与 fdatasync 同族但**独立配对 map**（C 侧分开），避免交叉配对
     attaches: &[
         Attach {
             category: "syscalls",
@@ -233,6 +234,16 @@ pub const SPECS: &[ProbeSpec] = &[ProbeSpec {
         Attach {
             category: "syscalls",
             event: "sys_exit_fsync",
+            alt_event: None,
+        },
+        Attach {
+            category: "syscalls",
+            event: "sys_enter_fdatasync",
+            alt_event: None,
+        },
+        Attach {
+            category: "syscalls",
+            event: "sys_exit_fdatasync",
             alt_event: None,
         },
     ],

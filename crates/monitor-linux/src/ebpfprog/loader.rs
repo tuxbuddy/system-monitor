@@ -310,6 +310,8 @@ fn prog_name_for(event: &str) -> &'static str {
         "sys_exit_openat" => "on_exit_open",
         "sys_enter_fsync" => "on_enter_fsync",
         "sys_exit_fsync" => "on_exit_fsync",
+        "sys_enter_fdatasync" => "on_enter_fdatasync",
+        "sys_exit_fdatasync" => "on_exit_fdatasync",
         "block_rq_issue" => "on_rq_issue",
         "block_rq_complete" => "on_rq_complete",
         "block_bio_complete" => "on_bio_complete",

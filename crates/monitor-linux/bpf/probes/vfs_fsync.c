@@ -81,3 +81,54 @@ int on_exit_fsync(void *ctx) {
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
+
+
+/* fdatasync 同族：**独立 map**（否则 enter_fsync 与 exit_fdatasync 会交叉配对） */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 16384);
+    __type(key, unsigned int);
+    __type(value, unsigned long long);
+} start_ts_fdata SEC(".maps");
+
+SEC("tracepoint/syscalls/sys_enter_fdatasync")
+int on_enter_fdatasync(void *ctx) {
+    unsigned long long now = bpf_ktime_get_ns();
+    unsigned int tid = (unsigned int)read_tid(ctx);
+    if (!tid)
+        return 0;
+    bpf_map_update_elem(&start_ts_fdata, &tid, &now, BPF_ANY);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_fdatasync")
+int on_exit_fdatasync(void *ctx) {
+    unsigned int tid = (unsigned int)read_tid(ctx);
+    unsigned long long now, delta, *tsp, *d;
+    unsigned int k = 0;
+    struct sm_ev *e;
+
+    if (!tid)
+        return 0;
+    tsp = bpf_map_lookup_elem(&start_ts_fdata, &tid);
+    if (!tsp)
+        return 0;
+    now = bpf_ktime_get_ns();
+    delta = now - *tsp;
+    bpf_map_delete_elem(&start_ts_fdata, &tid);
+    if (delta > 60000000000ULL)
+        return 0;
+    e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+    if (!e) {
+        d = bpf_map_lookup_elem(&dropped, &k);
+        if (d)
+            __sync_fetch_and_add(d, 1);
+        return 0;
+    }
+    e->value = delta / 1000; /* 纳秒 → 微秒 */
+    e->pid = tid;
+    e->dev = 0;
+    bpf_get_current_comm(e->comm, sizeof(e->comm));
+    bpf_ringbuf_submit(e, 0);
+    return 0;
+}
