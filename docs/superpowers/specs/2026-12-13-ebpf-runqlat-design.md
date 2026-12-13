@@ -55,8 +55,9 @@
 - 预算（§3）：`SM_EBPF_MAX_SECS` 超限 ⇒ unsupported；`SM_EBPF_MAX_ENTRIES` ⇒
   累计条目上限提前收窗（budget_hit 如实标注）；`SM_EBPF_MAX_SAMPLE_RATE` ⇒
   用户态每 N 取 1（均匀采样不改 p99，计数在产物中带 rate 注记）；
-- 门禁顺序：能力位（bpf_syscall/tracepoint/ringbuf，ringbuf ⇒ 内核 ≥5.8，v1 不做
-  perfbuf 降级）→ 租约（sched 相关四种写法查同一 `conflict`，fail closed）→ 预算。
+- 门禁顺序（#61 起）：**预算**（纯本地、可确定性断言，e2e/单测不依赖环境能力位）
+  → 能力位（bpf_syscall/tracepoint/ringbuf，ringbuf ⇒ 内核 ≥5.8，v1 不做 perfbuf 降级）
+  → 租约（sched 相关四种写法查同一 `conflict`，fail closed）→ 采集。
 
 ### 2.4 接入面与构建
 
