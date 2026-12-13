@@ -13,6 +13,8 @@
   7. 内核观测 kind（sched.runqlat 等）符合证据契约（#43）；
   8. 容器 / Pod 观测符合证据契约；看不到容器时必须说明原因（#42）。
      设 SM_EXPECT_CONTAINERS=1 可要求必须看到容器（宿主 cgroup 视图下运行）。
+  9. 探针租约读取端（#50）：free / held 拒挂（quality=unsupported + 原因）/
+     未冲突符号不误拦 / expired 放行 / invalid fail closed / stale 放行。
 """
 
 import json
@@ -20,6 +22,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else "system-monitor"
 FAILURES = []
@@ -130,6 +133,88 @@ def main():
         check("共享事件 kind 表齐备",
               {"sched.runqlat", "blockio.latency", "net.tcp_retrans", "memory.oom"} <= kinds,
               str(sorted(kinds)))
+
+        # ---- 探针租约读取端（#50 / manage-agent#20）----
+        # 独立进程：租约层在策略层之后（readonly 会先拒 L2），需要 trusted 才能到达；
+        # 租约路径由脚本掌控，逐个状态路径验证 fail closed 与如实标注。
+        lease_path = os.path.join(home, "probe.lease")
+        env2 = dict(os.environ, SM_HOME=home, SM_MCP_POLICY="trusted", SM_PROBE_LEASE=lease_path)
+        proc2 = subprocess.Popen([BIN, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, text=True, env=env2)
+
+        def wlease(obj):
+            with open(lease_path, "w") as f:
+                json.dump(obj, f)
+
+        def rfc3339(offset):
+            return (datetime.now(timezone.utc) + timedelta(seconds=offset)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        try:
+            doc, _ = rpc(proc2, 40, "ebpf_doctor", {})
+            pl = doc.get("probe_lease", {})
+            check("无租约文件时 probe_lease=free", pl.get("state") == "free", str(pl)[:200])
+
+            wlease({"owner": "manage-agent/ebpf-sensor", "pid": os.getpid(),
+                    "probes": ["vfs_read"], "expires_at": rfc3339(3600)})
+            doc, _ = rpc(proc2, 41, "ebpf_doctor", {})
+            pl = doc.get("probe_lease", {})
+            check("有效租约 probe_lease=held 且带占用者",
+                  pl.get("state") == "held" and pl.get("owner") == "manage-agent/ebpf-sensor",
+                  str(pl)[:200])
+
+            att, is_err = rpc(proc2, 42, "probe_attach",
+                              {"kind": "kprobe", "symbol": "vfs_read"}, expect_error=True)
+            txt = json.dumps(att, ensure_ascii=False)
+            check("租约占用时 probe_attach 明确 unsupported + 原因",
+                  is_err and "quality=unsupported" in txt and "manage-agent/ebpf-sensor" in txt,
+                  txt[:300])
+
+            att, is_err = rpc(proc2, 43, "probe_attach",
+                              {"kind": "kprobe", "symbol": "do_sys_open"}, expect_error=True)
+            txt = json.dumps(att, ensure_ascii=False)
+            check("未冲突符号不被租约误拦", is_err and "probe.lease" not in txt, txt[:300])
+
+            wlease({"owner": "manage-agent/ebpf-sensor", "pid": os.getpid(),
+                    "probes": ["vfs_read"], "expires_at": rfc3339(-60)})
+            doc, _ = rpc(proc2, 44, "ebpf_doctor", {})
+            check("过期租约标 expired",
+                  doc.get("probe_lease", {}).get("state") == "expired",
+                  str(doc.get("probe_lease"))[:200])
+            att, is_err = rpc(proc2, 45, "probe_attach",
+                              {"kind": "kprobe", "symbol": "vfs_read"}, expect_error=True)
+            txt = json.dumps(att, ensure_ascii=False)
+            check("过期租约不再拦截挂载", is_err and "probe.lease" not in txt, txt[:300])
+
+            with open(lease_path, "w") as f:
+                f.write("{not json")
+            doc, _ = rpc(proc2, 46, "ebpf_doctor", {})
+            check("损坏租约标 invalid",
+                  doc.get("probe_lease", {}).get("state") == "invalid",
+                  str(doc.get("probe_lease"))[:200])
+            att, is_err = rpc(proc2, 47, "probe_attach",
+                              {"kind": "kprobe", "symbol": "vfs_read"}, expect_error=True)
+            txt = json.dumps(att, ensure_ascii=False)
+            check("损坏租约 fail closed 拦截",
+                  is_err and "quality=unsupported" in txt and "fail closed" in txt, txt[:300])
+
+            dead = subprocess.Popen(["true"])
+            dead.wait()
+            wlease({"owner": "manage-agent/ebpf-sensor", "pid": dead.pid,
+                    "probes": ["vfs_read"], "expires_at": rfc3339(3600)})
+            doc, _ = rpc(proc2, 48, "ebpf_doctor", {})
+            check("持有者退出后租约判为 stale",
+                  doc.get("probe_lease", {}).get("state") == "stale",
+                  str(doc.get("probe_lease"))[:200])
+            att, is_err = rpc(proc2, 49, "probe_attach",
+                              {"kind": "kprobe", "symbol": "vfs_read"}, expect_error=True)
+            txt = json.dumps(att, ensure_ascii=False)
+            check("失效租约不再拦截挂载", is_err and "probe.lease" not in txt, txt[:300])
+        finally:
+            proc2.terminate()
+            try:
+                proc2.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc2.kill()
 
         # 容器 / Pod 观测（#42）：形状 + 证据契约 + 命名空间视图的诚实说明
         cont, _ = rpc(proc, 30, "container_list", {})
