@@ -550,6 +550,9 @@ impl CpuManagerApp {
                     })
                     .collect();
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.monospace(
+                        "PID      名称                CPU%    内存%      RSS",
+                    );
                     for r in rows {
                         ui.monospace(r);
                     }
@@ -630,6 +633,12 @@ impl CpuManagerApp {
             ui.add_space(6.0);
             for secs in [1u32, 3, 5, 10] {
                 ui.selectable_value(&mut self.res_probe_secs, secs, format!("{secs}s"));
+            }
+            // 未显式选 kind 时用注册表首个（默认 sched.runqlat）
+            if self.res_probe_kind.is_none()
+                && let Some(first) = monitor_linux::ebpfprog::registry::specs().first()
+            {
+                self.res_probe_kind = Some(first.kind.to_string());
             }
             let can_run = self.res_probe_kind.is_some() && !self.res_probe_running;
             if ui
@@ -822,7 +831,10 @@ impl CpuManagerApp {
             psi_mem_some10: None,
             psi_io_some10: None,
             res_tab: crate::resources::AttrTab::Process,
-            res_probe_kind: None,
+            // 默认选中注册表首个 kind：采集按钮开箱可点（不选也能采集）
+            res_probe_kind: monitor_linux::ebpfprog::registry::specs()
+                .first()
+                .map(|s| s.kind.to_string()),
             res_probe_secs: 3,
             res_probe_running: false,
             res_probe_result: None,
