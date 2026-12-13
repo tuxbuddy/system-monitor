@@ -1,0 +1,310 @@
+//! `ebpf` feature（issue #53）：按需 / 限时窗口的 `sched.runqlat` 探针。
+//!
+//! 纯逻辑（分桶、p99、预算、租约与能力位门禁）常编译、单测随 CI 跑；
+//! Aya 加载与挂载在 `loader` 子模块（仅 `ebpf` feature 编译，需要 clang）。
+//!
+//! 口径（与 docs/probe-ownership.md 一致）：
+//! - 默认不常驻：一次调用 = 一个限时窗口（`SM_EBPF_MAX_SECS` 上限）；
+//! - 挂载前过能力位（`ebpf::detect`）与 `probe.lease` 租约，不满足 →
+//!   `unsupported` + 原因，不静默降级；
+//! - 产出走 `bpf-event/v1`（value = p99 估计，完整直方图走 artifact_ref，
+//!   遵循 x-histogram-batch 口径），事件用 `probeschema::validate_event` 自校验。
+
+use serde_json::{Value, json};
+
+use crate::{ebpf, probelease};
+
+/// 直方图分桶数：桶 i 覆盖 [2^i, 2^(i+1)-1] ns，`le_i = 2^(i+1)-1`（i ≤ 62）。
+pub const BUCKET_COUNT: usize = 63;
+/// 单事件延迟上限：超过视为异常（残留时间戳 / 时钟问题），不进直方图。
+pub const MAX_DELTA_NS: u64 = 60_000_000_000;
+
+/// 探针运行结果或失败原因。
+#[derive(Debug)]
+pub enum RunqlatError {
+    /// 能力位 / 租约 / 预算不满足：按契约报 unsupported + 原因（不伪造能力）。
+    Unsupported(String),
+    /// 加载 / 挂载 / 读取等内部失败（环境问题，非「不支持」）。
+    Internal(String),
+}
+
+impl RunqlatError {
+    pub fn reason(&self) -> String {
+        match self {
+            RunqlatError::Unsupported(r) | RunqlatError::Internal(r) => r.clone(),
+        }
+    }
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, RunqlatError::Unsupported(_))
+    }
+}
+
+/// 一次窗口的聚合结果。
+#[derive(Debug, Clone)]
+pub struct RunqlatResult {
+    /// p99 估计（取所在桶上界）。
+    pub p99_ns: u64,
+    /// 进入直方图的事件数（采样后）。
+    pub count: u64,
+    /// 读到的事件总数（采样前）。
+    pub observed: u64,
+    /// 采样率（每 N 条取 1）。
+    pub sample_rate: u32,
+    /// ringbuf 满导致内核侧丢弃的事件数。
+    pub dropped: u64,
+    /// 超过 MAX_DELTA_NS 被剔除的事件数。
+    pub out_of_range: u64,
+    /// 累计直方图（`(le, count)`，已裁掉尾部全零桶）。
+    pub buckets: Vec<(u64, u64)>,
+    pub duration_secs: u32,
+    /// 命中 `SM_EBPF_MAX_ENTRIES` 条目预算提前收窗。
+    pub budget_hit: bool,
+    /// 直方图产物路径（artifact_ref）。
+    pub artifact_ref: String,
+    /// 产出且已通过契约校验的 `bpf-event/v1` 事件。
+    pub event: Value,
+}
+
+/// 延迟 → 桶下标：floor(log2(delta))，0 单独落桶 0，上限 BUCKET_COUNT-1。
+pub fn bucket_index(delta_ns: u64) -> usize {
+    if delta_ns == 0 {
+        return 0;
+    }
+    (63 - delta_ns.leading_zeros() as usize).min(BUCKET_COUNT - 1)
+}
+
+/// 桶 i 的上界（含）：`2^(i+1) - 1`（i ≤ 62 ⇒ 不溢出 u64）。
+pub fn bucket_le(idx: usize) -> u64 {
+    debug_assert!(idx < BUCKET_COUNT);
+    (1u64 << (idx + 1)) - 1
+}
+
+/// 由各桶原始计数求 p99 估计（桶上界）与总数。
+pub fn p99_ns(raw: &[u64; BUCKET_COUNT]) -> (u64, u64) {
+    let total: u64 = raw.iter().sum();
+    if total == 0 {
+        return (0, 0);
+    }
+    let target = (total * 99).div_ceil(100).max(1);
+    let mut cum = 0u64;
+    for (i, c) in raw.iter().enumerate() {
+        cum += c;
+        if cum >= target {
+            return (bucket_le(i), total);
+        }
+    }
+    (bucket_le(BUCKET_COUNT - 1), total)
+}
+
+/// 原始计数 → 累计直方图，裁掉尾部全零桶（le 严格升序、count 不回退）。
+pub fn cumulative(raw: &[u64; BUCKET_COUNT]) -> Vec<(u64, u64)> {
+    let last = raw.iter().rposition(|c| *c > 0);
+    let Some(last) = last else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(last + 1);
+    let mut cum = 0u64;
+    for c in raw.iter().take(last + 1) {
+        cum += c;
+        out.push((bucket_le(out.len()), cum));
+    }
+    out
+}
+
+/// 预算门禁：`SM_EBPF_MAX_SECS` 上限（probe-ownership.md §3）。
+pub fn check_budget(secs: u32) -> Result<ebpf::ResourceLimits, RunqlatError> {
+    if secs == 0 {
+        return Err(RunqlatError::Unsupported(
+            "secs 必须 ≥ 1（限时窗口）".to_string(),
+        ));
+    }
+    let limits = ebpf::ResourceLimits::from_env();
+    if u64::from(secs) > limits.max_session_secs {
+        return Err(RunqlatError::Unsupported(format!(
+            "请求 {secs}s 超出预算 SM_EBPF_MAX_SECS={}（按需/限时窗口上限）",
+            limits.max_session_secs
+        )));
+    }
+    Ok(limits)
+}
+
+/// 租约门禁：runqlat 涉及 `sched:sched_wakeup` / `sched:sched_switch`，
+/// 按多种常见写法查同一 `conflict`（fail closed：租约未列范围时任意符号都拦）。
+pub fn lease_conflict() -> Option<String> {
+    let st = probelease::read();
+    for sym in ["sched:sched_switch", "sched_switch", "sched:wakeup", "sched_wakeup"] {
+        if let Some(r) = st.conflict(sym) {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// 能力位门禁：bpf_syscall / tracepoint / ringbuf（ringbuf ⇒ 内核 ≥ 5.8，v1 用它承载事件）。
+pub fn check_capability() -> Result<(), RunqlatError> {
+    let cap = ebpf::detect();
+    for name in ["bpf_syscall", "tracepoint", "ringbuf"] {
+        match cap.features.iter().find(|f| f.name == name) {
+            Some(f) if f.ok => {}
+            Some(f) => {
+                return Err(RunqlatError::Unsupported(format!(
+                    "能力位 {name} 不可用：{}",
+                    f.detail
+                )));
+            }
+            None => {
+                return Err(RunqlatError::Unsupported(format!(
+                    "能力位 {name} 未探测到"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 跑一个限时窗口的 sched.runqlat。
+pub fn run_runqlat(secs: u32) -> Result<RunqlatResult, RunqlatError> {
+    check_capability()?;
+    if let Some(r) = lease_conflict() {
+        return Err(RunqlatError::Unsupported(r));
+    }
+    let limits = check_budget(secs)?;
+    collect(secs, &limits)
+}
+
+#[cfg(feature = "ebpf")]
+fn collect(secs: u32, limits: &ebpf::ResourceLimits) -> Result<RunqlatResult, RunqlatError> {
+    loader::collect(secs, limits)
+}
+
+#[cfg(not(feature = "ebpf"))]
+fn collect(_secs: u32, _limits: &ebpf::ResourceLimits) -> Result<RunqlatResult, RunqlatError> {
+    Err(RunqlatError::Unsupported(
+        "本构建未启用 ebpf feature（用 --features ebpf 重新构建后可用真实 BPF 加载路径）"
+            .to_string(),
+    ))
+}
+
+impl RunqlatResult {
+    /// CLI / e2e 消费的输出形态：state + bpf-event + 直方图摘要。
+    pub fn to_json(&self) -> Value {
+        json!({
+            "state": "ok",
+            "event": self.event,
+            "histogram": {
+                "buckets": self.buckets.iter().map(|(le, c)| json!({"le": le, "count": c})).collect::<Vec<_>>(),
+                "count": self.count,
+                "observed": self.observed,
+                "sample_rate": self.sample_rate,
+                "dropped": self.dropped,
+                "out_of_range": self.out_of_range,
+                "duration_secs": self.duration_secs,
+                "budget_hit": self.budget_hit,
+            },
+            "artifact_ref": self.artifact_ref,
+            "p99_ns": self.p99_ns,
+        })
+    }
+}
+
+#[cfg(feature = "ebpf")]
+mod loader;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_index_and_le_are_consistent() {
+        assert_eq!(bucket_index(0), 0);
+        assert_eq!(bucket_index(1), 0);
+        assert_eq!(bucket_index(2), 1);
+        assert_eq!(bucket_index(3), 1);
+        assert_eq!(bucket_index(1023), 9);
+        assert_eq!(bucket_index(1024), 10);
+        // 上界与覆盖一致：delta 落在 [2^i, 2^(i+1)-1] 且 ≤ le
+        // （实际事件已被 MAX_DELTA_NS=60s 过滤，这里覆盖到桶语义上界 2^63-1）
+        for delta in [0u64, 1, 2, 999, 1_000_000, (1u64 << 40) + 7, (1u64 << 63) - 1] {
+            let i = bucket_index(delta);
+            assert!(i < BUCKET_COUNT);
+            if delta > 0 {
+                assert!(delta <= bucket_le(i), "delta {delta} 超出桶上界");
+                if i > 0 {
+                    assert!(delta > bucket_le(i - 1), "delta {delta} 低于桶下界");
+                }
+            }
+        }
+        assert_eq!(bucket_le(62), (1u64 << 63) - 1);
+    }
+
+    #[test]
+    fn p99_picks_correct_bucket() {
+        let mut raw = [0u64; BUCKET_COUNT];
+        // 99 条落在桶 3（le=15），1 条落在桶 20
+        raw[3] = 99;
+        raw[20] = 1;
+        let (p99, total) = p99_ns(&raw);
+        assert_eq!(total, 100);
+        assert_eq!(p99, bucket_le(3), "p99 应落在累计 99% 的第一个桶");
+
+        // 全零
+        let (p99, total) = p99_ns(&[0u64; BUCKET_COUNT]);
+        assert_eq!((p99, total), (0, 0));
+
+        // 单条事件
+        let mut one = [0u64; BUCKET_COUNT];
+        one[0] = 1;
+        assert_eq!(p99_ns(&one).0, bucket_le(0));
+    }
+
+    #[test]
+    fn cumulative_is_non_decreasing_and_trimmed() {
+        let mut raw = [0u64; BUCKET_COUNT];
+        raw[0] = 2;
+        raw[5] = 3;
+        let c = cumulative(&raw);
+        assert_eq!(c.len(), 6, "尾部全零桶应裁掉");
+        assert_eq!(c[0], (bucket_le(0), 2));
+        assert_eq!(c[5], (bucket_le(5), 5));
+        assert!(c.windows(2).all(|w| w[0].1 <= w[1].1), "累计不回退");
+        assert!(c.windows(2).all(|w| w[0].0 < w[1].0), "le 严格升序");
+        assert!(cumulative(&[0u64; BUCKET_COUNT]).is_empty());
+    }
+
+    #[test]
+    fn budget_gate_uses_env_cap() {
+        // secs=0 拒绝
+        assert!(check_budget(0).is_err());
+        // 超上限拒绝（默认上限 300；若环境变量改小则按环境）
+        let cap = ebpf::ResourceLimits::from_env()
+            .max_session_secs
+            .min(u64::from(u32::MAX)) as u32;
+        let err = check_budget(cap + 1).expect_err("超预算应拒绝");
+        assert!(err.is_unsupported(), "预算超限应是 unsupported");
+        assert!(err.reason().contains("SM_EBPF_MAX_SECS"), "{}", err.reason());
+        // 上限内通过
+        assert!(check_budget(cap).is_ok());
+    }
+
+    #[test]
+    fn capability_gate_reports_reason() {
+        // 本测试环境（Linux 容器 / CI）至少能给出结构化结论；非 Linux 平台
+        // 也必须是 unsupported + 原因，而不是 panic 或假装可用。
+        match check_capability() {
+            Ok(()) => {}
+            Err(e) => {
+                assert!(e.is_unsupported());
+                assert!(!e.reason().trim().is_empty(), "unsupported 必须带原因");
+            }
+        }
+    }
+
+    #[test]
+    fn error_json_shape_for_cli() {
+        let e = RunqlatError::Unsupported("能力位 tracepoint 不可用：x".into());
+        assert!(e.is_unsupported());
+        assert_eq!(e.reason(), "能力位 tracepoint 不可用：x");
+        let i = RunqlatError::Internal("boom".into());
+        assert!(!i.is_unsupported());
+    }
+}

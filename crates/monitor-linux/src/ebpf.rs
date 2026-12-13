@@ -355,11 +355,13 @@ pub fn detect() -> EbpfCapability {
 fn bpf_syscall_available() -> bool {
     // BPF_PROG_TEST_RUN 之类需要参数;用 BPF_CMD 枚举首个命令 + 空 attr
     // 探测:ENOSYS=未实现,EPERM/EINVAL=已实现但被策略限制（视为"可达"）
+    // syscall 号必须走 libc::SYS_bpf：x86_64=321 但 aarch64=280，
+    // 硬编码 321 会在 ARM64 上把 bpf 误判为不可达（issue #53 正向验证暴露）。
     const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
     let attr = [0u8; 16];
     let r = unsafe {
         libc::syscall(
-            321, // __NR_bpf (x86_64/aarch64 同号)
+            libc::SYS_bpf,
             BPF_MAP_LOOKUP_ELEM,
             attr.as_ptr(),
             attr.len(),

@@ -10,6 +10,8 @@ repository.workspace = true
 default = ["gui", "probe-helper"]
 gui = ["monitor-app/gui", "dep:eframe"]
 probe-helper = []
+# 真实 BPF 加载路径（monitor-linux/ebpf；构建需要 clang）
+ebpf = ["monitor-linux/ebpf"]
 
 [[bin]]
 name = "system-monitor"

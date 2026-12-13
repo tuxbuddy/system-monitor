@@ -111,7 +111,11 @@ tracefs probe-helper）时的口径。**这是两侧的约定，不是单方面�
 
 ## 4. 边界（本仓不做什么）
 
-- 不实现 BPF 程序加载（仍是 tracefs 实验路径 + `ebpf` feature 后续演进）。
+- 默认不实现 BPF 程序加载（仍是 tracefs 实验路径）；可选 **`ebpf` feature**
+  （issue #53，默认关闭）经 Aya 加载真实 BPF 程序：按需 / 限时窗口的
+  `sched.runqlat`，挂载前过能力位与 probe.lease，资源预算走 §3，
+  产出走 bpf-event/v1（见
+  `docs/superpowers/specs/2026-12-13-ebpf-runqlat-design.md`）。
 - 不实现租约服务、不做宿主调度、不做 CRI 元数据注入。
 - 不代替 manage-agent 产出常驻探针事件；本仓只消费/校验共享格式。
 

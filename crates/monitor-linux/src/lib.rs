@@ -5,6 +5,7 @@ pub mod caps;
 pub mod cgroup;
 pub mod container;
 pub mod ebpf;
+pub mod ebpfprog;
 pub mod pi;
 pub mod platform;
 pub mod probe;

@@ -27,14 +27,18 @@ cd interop/bpf-schema-go && go test ./...            # BPF 事件契约跨语言
 - 本机容器验证（与 CI 同为 Linux 环境）：
   ```bash
   scripts/verify-container.sh              # 构建 + 全量单测 + 两档 clippy
-  scripts/verify-evidence-contract.py     # MCP stdio 端到端（证据契约 #39）
+  scripts/verify-evidence-contract.py     # MCP stdio 端到端（证据契约 #39/#42/#50、ebpf #53）
   scripts/verify-mtls-containers.sh       # 双容器真实 mTLS（agent serve + control connect，#38）
   ```
+
+- `ebpf` feature（#53，默认关闭）：`cargo build/test -p system-monitor --features ebpf`
+  需要 clang（build.rs 编译 `bpf/runqlat.c`）；契约 e2e 第 10 段覆盖容器内
+  「无能力位 → unsupported」路径，特权环境的正向路径证据见设计记录。
 
 ## 目录与依赖方向
 
 ```
-apps/monitor            system-monitor 二进制入口（TUI/GUI/MCP/mcp-approve/ebpf-doctor）
+apps/monitor            system-monitor 二进制入口（TUI/GUI/MCP/mcp-approve/ebpf-runqlat）
   └─ crates/monitor-app     应用服务层 + 前端（MCP、TUI、GUI）
        ├─ crates/monitor-remote   SSH 采集与远端动作
        └─ crates/monitor-linux    本地 /proc、cgroup、探针、平台能力
