@@ -27,6 +27,10 @@ fn main() {
         ebpf_runqlat(&args[1..]);
         return;
     }
+    if args.first().is_some_and(|a| a == "ebpf-probe") {
+        ebpf_probe(&args[1..]);
+        return;
+    }
     let want_tui = args.iter().any(|a| a == "--tui" || a == "--headless" || a == "-t");
     let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
     let tui = cfg!(not(feature = "gui")) || want_tui || !has_display;
@@ -51,6 +55,8 @@ fn print_help() {
          mcp-approve        签发 MCP L3 动作的一次性审批凭证（带外审批）\n\
          ebpf-runqlat       按需运行 sched.runqlat eBPF 探针 [--secs N]（需 --features ebpf\n\
                             构建；输出单行 JSON：state=ok|unsupported|error）\n\
+         ebpf-probe         按 kind 运行 BPF 探针 --kind <k> [--secs N]（kind 取自共享\n\
+                            事件契约表；需 --features ebpf 构建）\n\
          -h, --help         显示本帮助\n\
          \n\
          图形版需要桌面会话（Wayland/X11）；本编译{}图形界面。\n\
@@ -67,15 +73,20 @@ fn print_help() {
     );
 }
 
-/// 按需运行 sched.runqlat eBPF 探针（issue #53）。
-/// 输出单行 JSON：state=ok（event + histogram + artifact_ref）|
-/// unsupported（能力位/租约/预算不满足，reason 必带）| error（内部失败，退出码 1）。
-/// 用法：system-monitor ebpf-runqlat [--secs N]（N 为限时窗口秒数，受 SM_EBPF_MAX_SECS 约束）
-fn ebpf_runqlat(argv: &[String]) {
+/// 按 kind 运行探针：system-monitor ebpf-probe --kind <k> [--secs N]
+///
+/// kind 取自共享事件契约表（sched.runqlat / blockio.latency / blockio.error /
+/// memory.oom …）；unsupported 是合法结论（退出码 0），内部失败退出码 1。
+fn ebpf_probe(argv: &[String]) {
+    let mut kind = String::new();
     let mut secs: u32 = 5;
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
+            "--kind" if i + 1 < argv.len() => {
+                i += 1;
+                kind = argv[i].clone();
+            }
             "--secs" if i + 1 < argv.len() => {
                 i += 1;
                 match argv[i].parse::<u32>() {
@@ -88,8 +99,9 @@ fn ebpf_runqlat(argv: &[String]) {
             }
             "-h" | "--help" => {
                 println!(
-                    "用法：system-monitor ebpf-runqlat [--secs N]\n\
-                     N 为限时窗口秒数（受 SM_EBPF_MAX_SECS 预算约束）；输出单行 JSON"
+                    "用法：system-monitor ebpf-probe --kind <kind> [--secs N]\n\
+                     kind 取自共享事件契约表（如 sched.runqlat / blockio.latency /\n\
+                     blockio.error / memory.oom）；输出单行 JSON"
                 );
                 return;
             }
@@ -100,8 +112,12 @@ fn ebpf_runqlat(argv: &[String]) {
         }
         i += 1;
     }
-    match monitor_linux::ebpfprog::run_runqlat(secs) {
-        Ok(r) => println!("{}", r.to_json()),
+    if kind.trim().is_empty() {
+        eprintln!("缺少 --kind");
+        std::process::exit(2);
+    }
+    match monitor_linux::ebpfprog::run_probe(&kind, secs) {
+        Ok(out) => println!("{}", out.to_json()),
         Err(e) if e.is_unsupported() => {
             println!("{}", serde_json::json!({"state": "unsupported", "reason": e.reason()}));
         }
