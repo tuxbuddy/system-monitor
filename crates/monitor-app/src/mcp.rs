@@ -1096,17 +1096,35 @@ impl Server {
                 let stack = args.get("stack").and_then(|v| v.as_bool()).unwrap_or(false);
                 let pid = args.get("pid").and_then(|v| v.as_u64()).map(|v| v as u32);
                 let extra = args.get("args").and_then(|v| v.as_str()).unwrap_or("");
-                // 探针租约（issue #50 / manage-agent#20）：本机挂载前先读租约，
-                // 冲突即拒且不触碰既有活动探针；远端主机的租约文件不经本地读取，
-                // 成功载荷如实标注 not_checked。
+                // 探针租约（issue #50/#55 / manage-agent#20）：挂载前先判租约，
+                // 冲突即拒且不触碰既有活动探针。本机直接读文件；远端经 helper
+                // `lease` 命令查询（目标机读它自己的租约、pid 存活也在目标机判定），
+                // 与本机共用同一 conflict 口径；只有查询失败（如旧版 helper 无此
+                // 命令）才如实标 not_checked + 原因并继续挂载。
                 let lease = if host.is_none() {
                     let st = monitor_linux::probelease::read();
                     if let Some(reason) = st.conflict(symbol) {
                         return Err(reason);
                     }
-                    st.state_name().to_string()
+                    st.to_json()
                 } else {
-                    "not_checked".to_string()
+                    let queried = {
+                        let mut send =
+                            |cmd: &str| crate::probe_source::exchange(host.as_ref(), cmd);
+                        monitor_linux::probeclient::lease_via(&mut send)
+                    };
+                    match queried {
+                        Ok(st) => {
+                            if let Some(reason) = st.conflict(symbol) {
+                                return Err(reason);
+                            }
+                            st.to_json()
+                        }
+                        Err(e) => json!({
+                            "state": "not_checked",
+                            "reason": format!("远端租约查询失败：{e}"),
+                        }),
+                    }
                 };
                 let attach = monitor_linux::probeclient::Attach {
                     kind,

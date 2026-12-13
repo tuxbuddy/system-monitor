@@ -191,6 +191,66 @@ impl LeaseState {
         }
     }
 
+    /// 从 helper `lease` 命令返回的状态块重建租约状态（#55 远端链路）。
+    ///
+    /// 与 `to_json` 互为逆变换（`acquired_at` 不在报告面，重建为 `None`）；
+    /// 远端与本机走同一套 `conflict` 判定，不写第二套口径。
+    pub fn from_json(v: &Value) -> Result<LeaseState, String> {
+        let state = v
+            .get("state")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| "租约状态块缺少 state".to_string())?;
+        let reason = v
+            .get("reason")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        match state {
+            "free" => Ok(LeaseState::Free),
+            "invalid" => Ok(LeaseState::Invalid(reason)),
+            "held" | "expired" | "stale" => {
+                let owner = v
+                    .get("owner")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "租约状态块缺少 owner".to_string())?
+                    .to_string();
+                let pid = v
+                    .get("pid")
+                    .and_then(|x| x.as_u64())
+                    .filter(|&p| p <= u32::MAX as u64)
+                    .map(|p| p as u32);
+                let probes = v
+                    .get("probes")
+                    .and_then(|x| x.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|i| i.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let expires_at = v
+                    .get("expires_at")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let lease = Lease {
+                    owner,
+                    pid,
+                    probes,
+                    acquired_at: None,
+                    expires_at,
+                };
+                Ok(match state {
+                    "held" => LeaseState::Held(lease),
+                    "expired" => LeaseState::Expired(lease),
+                    _ => LeaseState::Stale(lease),
+                })
+            }
+            other => Err(format!("未知租约状态：{other}")),
+        }
+    }
+
     /// 供 `ebpf_doctor` / `probe_attach` payload 的状态块。
     pub fn to_json(&self) -> Value {
         let path = lease_path().display().to_string();
@@ -357,6 +417,47 @@ mod tests {
         assert_eq!(j["owner"], "manage-agent/ebpf-sensor");
         assert_eq!(j["pid"], std::process::id());
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn json_round_trip_preserves_state_and_conflict() {
+        let cases = vec![
+            LeaseState::Free,
+            LeaseState::Invalid("坏".into()),
+            LeaseState::Held(
+                parse_lease(&format!(
+                    r#"{{"owner":"ma","pid":7,"probes":["vfs_read"],"expires_at":"{FUTURE}"}}"#
+                ))
+                .unwrap(),
+            ),
+            LeaseState::Expired(
+                parse_lease(&format!(r#"{{"owner":"ma","expires_at":"{PAST}"}}"#)).unwrap(),
+            ),
+            LeaseState::Stale(
+                parse_lease(&format!(r#"{{"owner":"ma","pid":9,"expires_at":"{FUTURE}"}}"#)).unwrap(),
+            ),
+        ];
+        for c in cases {
+            let back = LeaseState::from_json(&c.to_json()).expect("逆变换应成功");
+            assert_eq!(back.state_name(), c.state_name());
+            for sym in ["vfs_read", "do_sys_open"] {
+                assert_eq!(
+                    back.conflict(sym).is_some(),
+                    c.conflict(sym).is_some(),
+                    "{} / {sym} 冲突判定必须一致",
+                    c.state_name()
+                );
+            }
+        }
+        assert!(LeaseState::from_json(&json!({})).is_err(), "缺 state 必须拒");
+        assert!(
+            LeaseState::from_json(&json!({"state":"held"})).is_err(),
+            "held 缺 owner 必须拒"
+        );
+        assert!(
+            LeaseState::from_json(&json!({"state":"nope"})).is_err(),
+            "未知状态必须拒"
+        );
     }
 
     #[test]
