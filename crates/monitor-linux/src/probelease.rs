@@ -167,14 +167,14 @@ impl LeaseState {
             LeaseState::Held(l) => {
                 if l.probes.is_empty() {
                     Some(format!(
-                        "quality=unsupported: 探针 {symbol} 挂载被拒——reason:                          {} 持有租约且未列出探针范围，按互斥处理（pid {}，到期 {}，probe.lease）",
+                        "quality=unsupported: 探针 {symbol} 挂载被拒——reason: {} 持有租约且未列出探针范围，按互斥处理（pid {}，到期 {}，probe.lease）",
                         l.owner,
                         l.pid.map(|p| p.to_string()).unwrap_or_else(|| "未知".to_string()),
                         l.expires_at,
                     ))
                 } else if l.probes.iter().any(|p| p == symbol) {
                     Some(format!(
-                        "quality=unsupported: 探针 {symbol} 挂载被拒——reason:                          目标符号已被 {} 的租约占用（pid {}，到期 {}，probe.lease）",
+                        "quality=unsupported: 探针 {symbol} 挂载被拒——reason: 目标符号已被 {} 的租约占用（pid {}，到期 {}，probe.lease）",
                         l.owner,
                         l.pid.map(|p| p.to_string()).unwrap_or_else(|| "未知".to_string()),
                         l.expires_at,
@@ -184,7 +184,7 @@ impl LeaseState {
                 }
             }
             LeaseState::Invalid(reason) => Some(format!(
-                "quality=unsupported: 探针 {symbol} 挂载被拒——reason:                  租约文件不可用（{reason}），按 fail closed 处理（{}）",
+                "quality=unsupported: 探针 {symbol} 挂载被拒——reason: 租约文件不可用（{reason}），按 fail closed 处理（{}）",
                 lease_path().display()
             )),
             _ => None,

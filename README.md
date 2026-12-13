@@ -138,6 +138,12 @@ CRI），本仓拿不到 ⇒ 标 `quality=unsupported` + 原因，**不返回占
   （`interop/bpf-schema-go/`，CI job `interop-go`）同跑，错误码一致才算契约没漂移。
 - **探针所有权**：同机部署 manage-agent 与 system-monitor 时的所有权、互斥租约与
   资源预算见 `docs/probe-ownership.md`。
+- **真实 BPF 加载（可选 `ebpf` feature，默认关闭）**：`system-monitor ebpf-runqlat
+  [--secs N]` 按需挂载 `sched_wakeup` / `sched_switch` tracepoint，产出
+  `sched.runqlat`（`bpf-event/v1`：value = p99 估计 + artifact_ref 完整直方图）；
+  能力位 / 租约 / 预算不满足时报 `state=unsupported` + 原因，不伪造读数。
+  构建需要 clang；设计记录见
+  `docs/superpowers/specs/2026-12-13-ebpf-runqlat-design.md`。
 
 ## CI 产物（GitHub Actions）
 

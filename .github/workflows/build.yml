@@ -216,10 +216,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: 构建（纯 TUI release，与本机验证同为 rust:1.97-bookworm 容器）
+      - name: 构建（纯 TUI release + ebpf feature，与本机验证同为 rust:1.97-bookworm 容器）
+        # 带 ebpf feature 构建：契约脚本第 10 段要走真实能力位门禁（#53），
+        # 容器内无 tracefs ⇒ 必须报 unsupported + 原因。
         run: |
           docker run --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \
-            bash -c 'cargo build --release --workspace --no-default-features'
+            bash -c 'apt-get update -qq && apt-get install -y -qq clang &&
+                     cargo build --release --workspace --no-default-features --features ebpf'
       - name: 契约端到端（命名空间视图）
         run: |
           docker run --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \

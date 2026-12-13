@@ -5,8 +5,15 @@ edition.workspace = true
 license.workspace = true
 description = "Linux 采集与控制：/proc、cgroup、信号、平台档案、探针"
 
+[features]
+# 真实 BPF 程序加载（Aya + 构建期 clang 编译 bpf/runqlat.c，issue #53）。
+# 默认关闭：不开时无 aya 依赖、不需要 clang，CI/纯 TUI 构建不受影响。
+ebpf = ["dep:aya"]
+
 [dependencies]
 monitor-core = { path = "../monitor-core" }
 libc = { workspace = true }
 nix = { workspace = true }
 serde_json = { workspace = true }
+# MSRV 1.87（0.15+ 要求 rustc 1.98，尚未发布）；MIT OR Apache-2.0
+aya = { version = "=0.14.0", optional = true }

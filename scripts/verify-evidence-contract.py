@@ -15,6 +15,8 @@
      设 SM_EXPECT_CONTAINERS=1 可要求必须看到容器（宿主 cgroup 视图下运行）。
   9. 探针租约读取端（#50）：free / held 拒挂（quality=unsupported + 原因）/
      未冲突符号不误拦 / expired 放行 / invalid fail closed / stale 放行。
+ 10. ebpf feature（#53）：容器内无 tracefs ⇒ ebpf-runqlat 必须报
+     state=unsupported + 原因（不伪造能力），退出码 0（unsupported 是合法结论）。
 """
 
 import json
@@ -215,6 +217,21 @@ def main():
                 proc2.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc2.kill()
+
+        # ---- ebpf feature e2e（#53）：无能力位 → unsupported + 原因 ----
+        # 容器内没有挂载 tracefs：能力位门禁必须拦下并说明原因；
+        # unsupported 是合法结论（退出码 0），不触碰内核、不伪造读数。
+        r = subprocess.run([BIN, "ebpf-runqlat", "--secs", "1"],
+                           capture_output=True, text=True, timeout=120)
+        out_lines = [l for l in r.stdout.splitlines() if l.strip()]
+        erun = json.loads(out_lines[-1]) if out_lines else {}
+        check("ebpf-runqlat 输出可解析 JSON", bool(erun), (r.stdout + r.stderr)[:300])
+        check("无能力位时 state=unsupported",
+              erun.get("state") == "unsupported", str(erun)[:300])
+        check("unsupported 必带 reason",
+              bool(str(erun.get("reason") or "").strip()), str(erun)[:300])
+        check("unsupported 退出码为 0（合法结论而非崩溃）",
+              r.returncode == 0, f"rc={r.returncode} {(r.stdout + r.stderr)[:200]}")
 
         # 容器 / Pod 观测（#42）：形状 + 证据契约 + 命名空间视图的诚实说明
         cont, _ = rpc(proc, 30, "container_list", {})

@@ -23,6 +23,10 @@ fn main() {
         mcp_approve(&args[1..]);
         return;
     }
+    if args.first().is_some_and(|a| a == "ebpf-runqlat") {
+        ebpf_runqlat(&args[1..]);
+        return;
+    }
     let want_tui = args.iter().any(|a| a == "--tui" || a == "--headless" || a == "-t");
     let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
     let tui = cfg!(not(feature = "gui")) || want_tui || !has_display;
@@ -45,6 +49,8 @@ fn print_help() {
          mcp, --mcp         以 MCP 服务运行（stdio，JSON-RPC；默认只读策略,\n\
                             可用 --mcp-policy=confirm|trusted 提升，L3 需审批凭证）\n\
          mcp-approve        签发 MCP L3 动作的一次性审批凭证（带外审批）\n\
+         ebpf-runqlat       按需运行 sched.runqlat eBPF 探针 [--secs N]（需 --features ebpf\n\
+                            构建；输出单行 JSON：state=ok|unsupported|error）\n\
          -h, --help         显示本帮助\n\
          \n\
          图形版需要桌面会话（Wayland/X11）；本编译{}图形界面。\n\
@@ -59,6 +65,51 @@ fn print_help() {
         env!("CARGO_PKG_VERSION"),
         if cfg!(feature = "gui") { "包含" } else { "未包含" }
     );
+}
+
+/// 按需运行 sched.runqlat eBPF 探针（issue #53）。
+/// 输出单行 JSON：state=ok（event + histogram + artifact_ref）|
+/// unsupported（能力位/租约/预算不满足，reason 必带）| error（内部失败，退出码 1）。
+/// 用法：system-monitor ebpf-runqlat [--secs N]（N 为限时窗口秒数，受 SM_EBPF_MAX_SECS 约束）
+fn ebpf_runqlat(argv: &[String]) {
+    let mut secs: u32 = 5;
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--secs" if i + 1 < argv.len() => {
+                i += 1;
+                match argv[i].parse::<u32>() {
+                    Ok(v) => secs = v,
+                    Err(_) => {
+                        eprintln!("--secs 必须是正整数");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "-h" | "--help" => {
+                println!(
+                    "用法：system-monitor ebpf-runqlat [--secs N]\n\
+                     N 为限时窗口秒数（受 SM_EBPF_MAX_SECS 预算约束）；输出单行 JSON"
+                );
+                return;
+            }
+            other => {
+                eprintln!("未知参数：{other}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    match monitor_linux::ebpfprog::run_runqlat(secs) {
+        Ok(r) => println!("{}", r.to_json()),
+        Err(e) if e.is_unsupported() => {
+            println!("{}", serde_json::json!({"state": "unsupported", "reason": e.reason()}));
+        }
+        Err(e) => {
+            println!("{}", serde_json::json!({"state": "error", "reason": e.reason()}));
+            std::process::exit(1);
+        }
+    }
 }
 
 /// 签发 MCP L3 动作的一次性审批凭证（带外：由人在本机执行，token 转交给 AI 会话）。
