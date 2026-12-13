@@ -33,12 +33,24 @@ pub struct EventKind {
     pub description: &'static str,
 }
 
-/// 首批四类内核观测事件（调度延迟 / 块 I/O 延迟 / TCP 重传 / OOM）。
+/// 共享内核观测事件命名表（首批四类 + P1 扩展：VFS/页缓存、直接内存回收、
+/// 内核丢包定位、中断/软中断/唤醒延迟，对应 manage-agent#21/#22/#23）。
 pub const EVENT_KINDS: &[EventKind] = &[
     EventKind { kind: "sched.runqlat", unit: "nanoseconds", description: "运行队列等待延迟" },
     EventKind { kind: "blockio.latency", unit: "microseconds", description: "块 I/O 延迟" },
     EventKind { kind: "net.tcp_retrans", unit: "count", description: "TCP 重传次数" },
     EventKind { kind: "memory.oom", unit: "count", description: "OOM 事件次数" },
+    EventKind { kind: "vfs.read", unit: "microseconds", description: "VFS 读延迟" },
+    EventKind { kind: "vfs.write", unit: "microseconds", description: "VFS 写延迟" },
+    EventKind { kind: "vfs.open", unit: "microseconds", description: "文件打开延迟" },
+    EventKind { kind: "vfs.fsync", unit: "microseconds", description: "fsync/fdatasync 延迟" },
+    EventKind { kind: "memory.major_fault", unit: "count", description: "Major Page Fault 次数" },
+    EventKind { kind: "memory.direct_reclaim", unit: "microseconds", description: "直接内存回收(Direct Reclaim)耗时" },
+    EventKind { kind: "net.skb_drop", unit: "count", description: "内核协议栈丢包(kfree_skb)次数" },
+    EventKind { kind: "irq.hardirq", unit: "microseconds", description: "硬中断耗时" },
+    EventKind { kind: "irq.softirq", unit: "microseconds", description: "软中断耗时" },
+    EventKind { kind: "sched.wakeup_latency", unit: "nanoseconds", description: "进程唤醒延迟" },
+    EventKind { kind: "sched.migrations", unit: "count", description: "CPU 迁移次数" },
 ];
 
 /// 契约校验失败（错误码跨语言稳定，展示文案可本地化）。

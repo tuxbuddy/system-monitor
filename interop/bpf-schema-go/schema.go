@@ -32,6 +32,17 @@ var EventKinds = []EventKind{
 	{Kind: "blockio.latency", Unit: "microseconds", Description: "块 I/O 延迟"},
 	{Kind: "net.tcp_retrans", Unit: "count", Description: "TCP 重传次数"},
 	{Kind: "memory.oom", Unit: "count", Description: "OOM 事件次数"},
+	{Kind: "vfs.read", Unit: "microseconds", Description: "VFS 读延迟"},
+	{Kind: "vfs.write", Unit: "microseconds", Description: "VFS 写延迟"},
+	{Kind: "vfs.open", Unit: "microseconds", Description: "文件打开延迟"},
+	{Kind: "vfs.fsync", Unit: "microseconds", Description: "fsync/fdatasync 延迟"},
+	{Kind: "memory.major_fault", Unit: "count", Description: "Major Page Fault 次数"},
+	{Kind: "memory.direct_reclaim", Unit: "microseconds", Description: "直接内存回收(Direct Reclaim)耗时"},
+	{Kind: "net.skb_drop", Unit: "count", Description: "内核协议栈丢包(kfree_skb)次数"},
+	{Kind: "irq.hardirq", Unit: "microseconds", Description: "硬中断耗时"},
+	{Kind: "irq.softirq", Unit: "microseconds", Description: "软中断耗时"},
+	{Kind: "sched.wakeup_latency", Unit: "nanoseconds", Description: "进程唤醒延迟"},
+	{Kind: "sched.migrations", Unit: "count", Description: "CPU 迁移次数"},
 }
 
 // Error 携带稳定错误码（跨语言一致性判定用，勿随意改动）。

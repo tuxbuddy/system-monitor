@@ -2,10 +2,81 @@
   "schema": "bpf-event/v1",
   "note": "跨语言黄金向量：Rust（crates/monitor-core/tests/bpf_schema_vectors.rs）与 Go（interop/bpf-schema-go）跑同一份文件；expect=invalid 时 error_code 必须两侧一致。",
   "kinds": [
-    { "kind": "sched.runqlat", "unit": "nanoseconds", "description": "运行队列等待延迟" },
-    { "kind": "blockio.latency", "unit": "microseconds", "description": "块 I/O 延迟" },
-    { "kind": "net.tcp_retrans", "unit": "count", "description": "TCP 重传次数" },
-    { "kind": "memory.oom", "unit": "count", "description": "OOM 事件次数" }
+    {
+      "kind": "sched.runqlat",
+      "unit": "nanoseconds",
+      "description": "运行队列等待延迟"
+    },
+    {
+      "kind": "blockio.latency",
+      "unit": "microseconds",
+      "description": "块 I/O 延迟"
+    },
+    {
+      "kind": "net.tcp_retrans",
+      "unit": "count",
+      "description": "TCP 重传次数"
+    },
+    {
+      "kind": "memory.oom",
+      "unit": "count",
+      "description": "OOM 事件次数"
+    },
+    {
+      "kind": "vfs.read",
+      "unit": "microseconds",
+      "description": "VFS 读延迟"
+    },
+    {
+      "kind": "vfs.write",
+      "unit": "microseconds",
+      "description": "VFS 写延迟"
+    },
+    {
+      "kind": "vfs.open",
+      "unit": "microseconds",
+      "description": "文件打开延迟"
+    },
+    {
+      "kind": "vfs.fsync",
+      "unit": "microseconds",
+      "description": "fsync/fdatasync 延迟"
+    },
+    {
+      "kind": "memory.major_fault",
+      "unit": "count",
+      "description": "Major Page Fault 次数"
+    },
+    {
+      "kind": "memory.direct_reclaim",
+      "unit": "microseconds",
+      "description": "直接内存回收(Direct Reclaim)耗时"
+    },
+    {
+      "kind": "net.skb_drop",
+      "unit": "count",
+      "description": "内核协议栈丢包(kfree_skb)次数"
+    },
+    {
+      "kind": "irq.hardirq",
+      "unit": "microseconds",
+      "description": "硬中断耗时"
+    },
+    {
+      "kind": "irq.softirq",
+      "unit": "microseconds",
+      "description": "软中断耗时"
+    },
+    {
+      "kind": "sched.wakeup_latency",
+      "unit": "nanoseconds",
+      "description": "进程唤醒延迟"
+    },
+    {
+      "kind": "sched.migrations",
+      "unit": "count",
+      "description": "CPU 迁移次数"
+    }
   ],
   "event_cases": [
     {
@@ -17,7 +88,10 @@
         "observed_at": "2026-12-12T00:00:00Z",
         "value": 1234,
         "unit": "nanoseconds",
-        "labels": { "pid": 42, "comm": "ffmpeg" }
+        "labels": {
+          "pid": 42,
+          "comm": "ffmpeg"
+        }
       }
     },
     {
@@ -52,7 +126,10 @@
         "observed_at": "2026-12-12T00:00:03Z",
         "value": 1,
         "unit": "count",
-        "labels": { "pid": 4242, "comm": "oom-killer" }
+        "labels": {
+          "pid": 4242,
+          "comm": "oom-killer"
+        }
       }
     },
     {
@@ -193,7 +270,11 @@
         "observed_at": "2026-12-12T00:00:00Z",
         "value": 1,
         "unit": "nanoseconds",
-        "labels": { "pid": { "nested": 1 } }
+        "labels": {
+          "pid": {
+            "nested": 1
+          }
+        }
       }
     },
     {
@@ -231,7 +312,9 @@
         "observed_at": "2026-12-12T00:00:08Z",
         "value": 2,
         "unit": "count",
-        "future_field": { "anything": true }
+        "future_field": {
+          "anything": true
+        }
       }
     },
     {
@@ -254,8 +337,179 @@
         "schema": "bpf-event/v1",
         "kind": "blockio.latency",
         "observed_at": "2026-12-12T00:00:05Z",
-        "value": { "buckets": [ { "le": 10, "count": 1 } ] },
+        "value": {
+          "buckets": [
+            {
+              "le": 10,
+              "count": 1
+            }
+          ]
+        },
         "unit": "microseconds"
+      }
+    },
+    {
+      "name": "vfs_read_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "vfs.read",
+        "observed_at": "2026-12-12T00:00:10Z",
+        "value": 412,
+        "unit": "microseconds",
+        "labels": {
+          "pid": 910,
+          "comm": "postgres",
+          "fs": "ext4"
+        }
+      }
+    },
+    {
+      "name": "vfs_write_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "vfs.write",
+        "observed_at": "2026-12-12T00:00:11Z",
+        "value": 388,
+        "unit": "microseconds",
+        "labels": {
+          "pid": 910,
+          "comm": "postgres",
+          "fs": "ext4"
+        }
+      }
+    },
+    {
+      "name": "vfs_open_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "vfs.open",
+        "observed_at": "2026-12-12T00:00:12Z",
+        "value": 95,
+        "unit": "microseconds",
+        "labels": {
+          "pid": 221,
+          "comm": "nginx",
+          "mnt": "/data"
+        }
+      }
+    },
+    {
+      "name": "vfs_fsync_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "vfs.fsync",
+        "observed_at": "2026-12-12T00:00:13Z",
+        "value": 7300,
+        "unit": "microseconds",
+        "artifact_ref": "artifact_fsync_001"
+      }
+    },
+    {
+      "name": "memory_major_fault_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "memory.major_fault",
+        "observed_at": "2026-12-12T00:00:14Z",
+        "value": 17,
+        "unit": "count",
+        "labels": {
+          "pid": 612,
+          "comm": "clickhouse"
+        }
+      }
+    },
+    {
+      "name": "memory_direct_reclaim_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "memory.direct_reclaim",
+        "observed_at": "2026-12-12T00:00:15Z",
+        "value": 24500,
+        "unit": "microseconds",
+        "labels": {
+          "pid": 612,
+          "comm": "clickhouse"
+        }
+      }
+    },
+    {
+      "name": "net_skb_drop_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "net.skb_drop",
+        "observed_at": "2026-12-12T00:00:16Z",
+        "value": 4,
+        "unit": "count",
+        "labels": {
+          "reason": "NO_SOCKET",
+          "device": "eth0"
+        }
+      }
+    },
+    {
+      "name": "irq_hardirq_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "irq.hardirq",
+        "observed_at": "2026-12-12T00:00:17Z",
+        "value": 210,
+        "unit": "microseconds",
+        "labels": {
+          "irq": "24",
+          "device": "virtio0-input.0"
+        }
+      }
+    },
+    {
+      "name": "irq_softirq_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "irq.softirq",
+        "observed_at": "2026-12-12T00:00:18Z",
+        "value": 1560,
+        "unit": "microseconds",
+        "labels": {
+          "type": "NET_RX"
+        }
+      }
+    },
+    {
+      "name": "sched_wakeup_latency_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.wakeup_latency",
+        "observed_at": "2026-12-12T00:00:19Z",
+        "value": 8600,
+        "unit": "nanoseconds",
+        "labels": {
+          "pid": 77,
+          "comm": "java"
+        }
+      }
+    },
+    {
+      "name": "sched_migrations_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "sched.migrations",
+        "observed_at": "2026-12-12T00:00:20Z",
+        "value": 3,
+        "unit": "count",
+        "labels": {
+          "pid": 77,
+          "comm": "java"
+        }
       }
     }
   ],
@@ -265,9 +519,18 @@
       "expect": "valid",
       "histogram": {
         "buckets": [
-          { "le": 10, "count": 5 },
-          { "le": 20, "count": 10 },
-          { "le": 100, "count": 10 }
+          {
+            "le": 10,
+            "count": 5
+          },
+          {
+            "le": 20,
+            "count": 10
+          },
+          {
+            "le": 100,
+            "count": 10
+          }
         ]
       }
     },
@@ -277,8 +540,14 @@
       "error_code": "histogram_le_not_ascending",
       "histogram": {
         "buckets": [
-          { "le": 10, "count": 1 },
-          { "le": 5, "count": 2 }
+          {
+            "le": 10,
+            "count": 1
+          },
+          {
+            "le": 5,
+            "count": 2
+          }
         ]
       }
     },
@@ -288,8 +557,14 @@
       "error_code": "histogram_count_decreasing",
       "histogram": {
         "buckets": [
-          { "le": 10, "count": 5 },
-          { "le": 20, "count": 2 }
+          {
+            "le": 10,
+            "count": 5
+          },
+          {
+            "le": 20,
+            "count": 2
+          }
         ]
       }
     },
@@ -297,25 +572,42 @@
       "name": "hist_empty_buckets",
       "expect": "invalid",
       "error_code": "histogram_empty_buckets",
-      "histogram": { "buckets": [] }
+      "histogram": {
+        "buckets": []
+      }
     },
     {
       "name": "hist_missing_buckets",
       "expect": "invalid",
       "error_code": "histogram_missing_buckets",
-      "histogram": { "unit": "nanoseconds" }
+      "histogram": {
+        "unit": "nanoseconds"
+      }
     },
     {
       "name": "hist_bad_bucket",
       "expect": "invalid",
       "error_code": "histogram_bad_bucket",
-      "histogram": { "buckets": [ { "le": 10 } ] }
+      "histogram": {
+        "buckets": [
+          {
+            "le": 10
+          }
+        ]
+      }
     },
     {
       "name": "hist_count_u64_max",
       "expect": "valid",
       "note": "累计计数取 u64 上界：Rust 侧 as_u64 接受；Go 侧必须同样按无符号 64 位解析，不得按 int64 截断",
-      "histogram": { "buckets": [ { "le": 10, "count": 18446744073709551615 } ] }
+      "histogram": {
+        "buckets": [
+          {
+            "le": 10,
+            "count": 18446744073709551615
+          }
+        ]
+      }
     }
   ],
   "histogram_batches": [
@@ -328,9 +620,18 @@
       "expect_value": 100,
       "histogram": {
         "buckets": [
-          { "le": 10, "count": 2 },
-          { "le": 50, "count": 6 },
-          { "le": 100, "count": 10 }
+          {
+            "le": 10,
+            "count": 2
+          },
+          {
+            "le": 50,
+            "count": 6
+          },
+          {
+            "le": 100,
+            "count": 10
+          }
         ]
       }
     },
@@ -343,9 +644,106 @@
       "expect_value": 20,
       "histogram": {
         "buckets": [
-          { "le": 10, "count": 5 },
-          { "le": 20, "count": 10 },
-          { "le": 100, "count": 10 }
+          {
+            "le": 10,
+            "count": 5
+          },
+          {
+            "le": 20,
+            "count": 10
+          },
+          {
+            "le": 100,
+            "count": 10
+          }
+        ]
+      }
+    },
+    {
+      "name": "batch_vfs_fsync",
+      "kind": "vfs.fsync",
+      "unit": "microseconds",
+      "observed_at": "2026-12-12T00:00:30Z",
+      "artifact_ref": "artifact_hist_fsync_001",
+      "expect_value": 10000,
+      "histogram": {
+        "buckets": [
+          {
+            "le": 100,
+            "count": 30
+          },
+          {
+            "le": 1000,
+            "count": 90
+          },
+          {
+            "le": 10000,
+            "count": 120
+          }
+        ]
+      }
+    },
+    {
+      "name": "batch_memory_direct_reclaim",
+      "kind": "memory.direct_reclaim",
+      "unit": "microseconds",
+      "observed_at": "2026-12-12T00:00:31Z",
+      "artifact_ref": "artifact_hist_reclaim_001",
+      "expect_value": 10000,
+      "histogram": {
+        "buckets": [
+          {
+            "le": 1000,
+            "count": 20
+          },
+          {
+            "le": 10000,
+            "count": 55
+          }
+        ]
+      }
+    },
+    {
+      "name": "batch_irq_softirq",
+      "kind": "irq.softirq",
+      "unit": "microseconds",
+      "observed_at": "2026-12-12T00:00:32Z",
+      "artifact_ref": "artifact_hist_softirq_001",
+      "expect_value": 5000,
+      "histogram": {
+        "buckets": [
+          {
+            "le": 50,
+            "count": 80
+          },
+          {
+            "le": 500,
+            "count": 190
+          },
+          {
+            "le": 5000,
+            "count": 200
+          }
+        ]
+      }
+    },
+    {
+      "name": "batch_sched_wakeup",
+      "kind": "sched.wakeup_latency",
+      "unit": "nanoseconds",
+      "observed_at": "2026-12-12T00:00:33Z",
+      "artifact_ref": "artifact_hist_wakeup_001",
+      "expect_value": 10000,
+      "histogram": {
+        "buckets": [
+          {
+            "le": 1000,
+            "count": 40
+          },
+          {
+            "le": 10000,
+            "count": 64
+          }
         ]
       }
     }

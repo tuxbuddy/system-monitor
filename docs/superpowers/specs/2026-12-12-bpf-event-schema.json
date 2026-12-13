@@ -4,11 +4,35 @@
   "title": "BPF 事件契约 v1（system-monitor 与 manage-agent 的 ebpf-sensor 共享）",
   "description": "两侧共享的 BPF 事件线格式。未知字段被忽略（向前兼容）；校验失败用 x-error-codes 中的稳定错误码表达。",
   "type": "object",
-  "required": ["schema", "kind", "observed_at", "value", "unit"],
+  "required": [
+    "schema",
+    "kind",
+    "observed_at",
+    "value",
+    "unit"
+  ],
   "properties": {
-    "schema": { "const": "bpf-event/v1" },
+    "schema": {
+      "const": "bpf-event/v1"
+    },
     "kind": {
-      "enum": ["sched.runqlat", "blockio.latency", "net.tcp_retrans", "memory.oom"],
+      "enum": [
+        "sched.runqlat",
+        "blockio.latency",
+        "net.tcp_retrans",
+        "memory.oom",
+        "vfs.read",
+        "vfs.write",
+        "vfs.open",
+        "vfs.fsync",
+        "memory.major_fault",
+        "memory.direct_reclaim",
+        "net.skb_drop",
+        "irq.hardirq",
+        "irq.softirq",
+        "sched.wakeup_latency",
+        "sched.migrations"
+      ],
       "description": "事件种类；与 kind 命名表一一对应，单位固定。"
     },
     "observed_at": {
@@ -16,15 +40,33 @@
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$",
       "description": "RFC3339 UTC，秒精度；且不得早于 1970-01-01T00:00:00Z（证据以纪元秒承载，早于纪元的时刻没有纪元秒表示，校验按 bad_observed_at 拒绝）。"
     },
-    "value": { "type": "number", "description": "读数；单位由 kind 决定。" },
-    "unit": { "enum": ["nanoseconds", "microseconds", "count"] },
+    "value": {
+      "type": "number",
+      "description": "读数；单位由 kind 决定。"
+    },
+    "unit": {
+      "enum": [
+        "nanoseconds",
+        "microseconds",
+        "count"
+      ]
+    },
     "labels": {
       "type": "object",
       "description": "可选标签（pid / comm / tgid 等）。",
-      "additionalProperties": { "type": ["string", "number", "boolean"] }
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ]
+      }
     },
     "artifact_ref": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "产物引用（原始事件文件 / 火焰图）。"
     },
     "source": {
@@ -54,7 +96,9 @@
   "x-histogram": {
     "title": "直方图桶定义（延迟类 kind 共享）",
     "type": "object",
-    "required": ["buckets"],
+    "required": [
+      "buckets"
+    ],
     "properties": {
       "buckets": {
         "type": "array",
@@ -62,9 +106,15 @@
         "description": "桶按 le 严格升序；count 为累计值且不回退。",
         "items": {
           "type": "object",
-          "required": ["le", "count"],
+          "required": [
+            "le",
+            "count"
+          ],
           "properties": {
-            "le": { "type": "number", "description": "桶上界（含）。" },
+            "le": {
+              "type": "number",
+              "description": "桶上界（含）。"
+            },
             "count": {
               "type": "integer",
               "minimum": 0,
@@ -87,7 +137,10 @@
   "x-histogram-batch": {
     "title": "直方图批次承载方式（manage-agent#19 第 3 条的书面结论）",
     "description": "延迟类直方图批次以「单值代表 + 产物引用」承载：value = 代表分位估计（p99），完整直方图（buckets）走 artifact_ref 指向的文件，该文件必须符合 x-histogram 规则。不把 buckets 内联进 value —— Evidence Contract 规定 quality=valid 必须带 value，内联会逼出「有直方图就没 value」的特例。",
-    "required": ["value", "artifact_ref"],
+    "required": [
+      "value",
+      "artifact_ref"
+    ],
     "value": {
       "type": "number",
       "description": "代表分位估计（p99）。",
