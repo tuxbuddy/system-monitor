@@ -34,6 +34,26 @@
   （`interop/bpf-schema-go/`），错误码一致才算契约没漂移；
 - 探针所有权与共存规则见 `docs/probe-ownership.md`。
 
+## 探针家族（P1，issue #61）
+
+`ebpf` feature（默认关闭）下的探针由 **kind 注册表**（`crates/monitor-linux/src/ebpfprog/registry.rs`）
+驱动，CLI / MCP / 资源页三面同源：
+
+| kind | 承载 | 挂载点 | 说明 |
+| --- | --- | --- | --- |
+| `sched.runqlat` | 延迟类（直方图 + p99） | sched_wakeup + sched_switch | 运行队列等待延迟 |
+| `blockio.latency` | 延迟类 | block_rq_issue + block_rq_complete | **rq 指针配对**（见下） |
+| `blockio.error` | 计数类（top-N） | block_bio_complete | 块设备 I/O 错误（坏盘预警，manage-agent#44 同表） |
+| `memory.oom` | 计数类（top-N） | oom:oom_mark_init / oom:mark_victim | OOM 触发次数（事件名跨内核候选） |
+
+- **blockio 配对键 = request 指针（rq）**，禁用 (dev, sector)：并发同扇区 / 拆分合并 /
+  部分完成都会让 (dev,sector) 错配（manage-agent#46 的 P0 正确性问题）。
+  该内核若无 `rq` 字段 ⇒ **unsupported + 原因**，不产出读数。
+- **字段偏移不硬编码**：tracepoint 布局随内核变化 ⇒ 用户态解析 tracefs `format` 后经
+  `offsets` map 下发，C 侧用 `bpf_probe_read_kernel` 按偏移读取。
+- **计数类**产出：`value` = 窗口总计数，完整 top-N 明细走 `artifact_ref`。
+- **真机校验**：`scripts/verify-ebpf-kernel.sh`（特权容器 + tracefs，CI job `ebpf-kernel`）。
+
 ## 资源上限（可配置）
 
 | 环境变量 | 默认 | 说明 |

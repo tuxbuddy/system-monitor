@@ -19,6 +19,8 @@
      state=unsupported + 原因（不伪造能力），退出码 0（unsupported 是合法结论）。
  11. MCP 面（#61）：readonly 下 ebpf_runqlat 被策略拒绝（L2，与 probe_attach 同级）；
      trusted 下返回 state=unsupported + reason（能力位门禁，不伪造读数）。
+ 12. 探针家族（#61/P1）：已实现 kind 枚举、未知 kind 拒绝、unsupported 口径、
+     延迟类（histogram）与计数类（counts）两种承载形状。
 """
 
 import json
@@ -247,6 +249,38 @@ def main():
         dtxt = json.dumps(denied, ensure_ascii=False)
         check("readonly 下 ebpf_runqlat 被策略拒绝（L2，与 probe_attach 同级）",
               is_denied and "policy_denied" in dtxt and "L2" in dtxt, dtxt[:300])
+
+        # ---- 探针家族（#61/P1）：kind 枚举 + 未知 kind 拒绝 + 两类产出形状 ----
+        known = ["sched.runqlat", "blockio.latency", "blockio.error", "memory.oom"]
+        for k in known:
+            rr = subprocess.run([BIN, "ebpf-probe", "--kind", k, "--secs", "1"],
+                                capture_output=True, text=True, timeout=120)
+            lines = [l for l in rr.stdout.splitlines() if l.strip()]
+            payload = json.loads(lines[-1]) if lines else {}
+            check(f"kind {k} 输出可解析且带 state",
+                  payload.get("state") in ("ok", "unsupported"), str(payload)[:200])
+            if payload.get("state") == "unsupported":
+                check(f"kind {k} unsupported 带 reason",
+                      bool(str(payload.get("reason") or "").strip()), str(payload)[:200])
+            else:
+                ev = payload.get("event", {})
+                check(f"kind {k} 事件过契约形状",
+                      ev.get("schema") == "bpf-event/v1" and ev.get("kind") == k,
+                      str(ev)[:200])
+                has_hist = "histogram" in payload
+                has_counts = "counts" in payload
+                check(f"kind {k} 承载形状正确（直方图或计数）",
+                      has_hist != has_counts, str(payload)[:200])
+
+        # 未知 kind：必须拒绝且说明已实现清单
+        ru = subprocess.run([BIN, "ebpf-probe", "--kind", "no.such.kind", "--secs", "1"],
+                            capture_output=True, text=True, timeout=60)
+        ulines = [l for l in ru.stdout.splitlines() if l.strip()]
+        upayload = json.loads(ulines[-1]) if ulines else {}
+        check("未知 kind 被拒（unsupported + 原因含 kind）",
+              upayload.get("state") == "unsupported"
+              and "no.such.kind" in str(upayload.get("reason") or ""),
+              str(upayload)[:200])
 
         # 容器 / Pod 观测（#42）：形状 + 证据契约 + 命名空间视图的诚实说明
         cont, _ = rpc(proc, 30, "container_list", {})

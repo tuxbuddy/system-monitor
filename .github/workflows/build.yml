@@ -243,6 +243,22 @@ jobs:
       - name: 双容器 mTLS 演示
         run: scripts/verify-mtls-containers.sh
 
+  # 真实内核正确性（设计档 §6.1）：特权容器 + tracefs，跑 P1 子集探针。
+  # 失败即红：契约回归与真机语义都要在 PR 上自动暴露。
+  ebpf-kernel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 构建（feature ebpf）
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \
+            bash -c 'apt-get update -qq && apt-get install -y -qq clang &&
+                     cargo build --release --workspace --no-default-features --features ebpf'
+      - name: 真实内核校验
+        run: |
+          docker run --privileged --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \
+            bash scripts/verify-ebpf-kernel.sh
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build

@@ -29,6 +29,7 @@ cd interop/bpf-schema-go && go test ./...            # BPF 事件契约跨语言
   scripts/verify-container.sh              # 构建 + 全量单测 + 两档 clippy
   scripts/verify-evidence-contract.py     # MCP stdio 端到端（证据契约 #39/#42/#50、ebpf #53）
   scripts/verify-mtls-containers.sh       # 双容器真实 mTLS（agent serve + control connect，#38）
+  scripts/verify-ebpf-kernel.sh            # 真实内核正确性（特权容器 + tracefs，P1 探针家族）
   ```
 
 - `ebpf` feature（#53，默认关闭）：`cargo build/test -p system-monitor --features ebpf`
@@ -71,6 +72,12 @@ interop/bpf-schema-go    BPF 事件契约的 Go 参考实现（#43）：与 Rust
 
    `catalog_covers_every_advertised_tool` 与 `docs_list_every_advertised_tool` 测试会卡住这三处不一致。
 3. **默认只读**：MCP 默认 `readonly`；策略裁决在服务端，工具注解只是提示。破坏性动作（KILL、进程树、删除分组）必须按 L3 处理并支持一次性 `approval_token`。
+4. **探针家族单一真相**：kind 清单以 `monitor_linux::ebpfprog::registry::SPECS` 为准；
+   CLI / MCP / 资源页三面都从注册表取，不得各自硬编码清单。
+5. **tracepoint 字段偏移不硬编码**：字段布局随内核变化（实测 7.0.14：`block_rq_issue` 无
+   `rq`、`dev` 是 u32@8、`oom_mark_init` 改名 `mark_victim`、`comm` 常为 `__data_loc`）⇒
+   一律运行时从 tracefs `format` 解析偏移，经 `offsets` map 下发；缺必需字段 ⇒
+   `unsupported` + 原因，**不产出可能错配的读数**。
 4. **SSH 目标先校验**：远端主机必须经 `SshTarget::parse`，不得把用户输入拼进 shell；远端命令一律只读或经统一动作层。
 5. **不提权**：GUI/TUI 本身不提权；tracefs 探针只经 root helper 的 unix socket（`scripts/install-probe-helper.sh`）。
 6. **不伪造能力**：PSI、BTF、uprobe、memory cgroup 等不可用时必须显式标记 `unsupported`/原因，不能返回 0 或“看起来正常”的数据。远端采集失败要带 `stale` 与 `last_error`。能力矩阵与探针结果同样按证据契约（`monitor_core::evidence`）产出 `quality` + `reason`。eBPF 能力按**特性位**逐项探测（不用内核版本整体门限），与 manage-agent 共享同一张表（见 `docs/probe-ownership.md`）。
