@@ -1,4 +1,4 @@
-# 资源管理器页面 + BPF 探针家族（15 kind）设计
+# 资源管理器页面 + BPF 探针家族（共享表全 kind）设计
 
 日期：2026-12-13 ｜ 状态：已评审通过（方案 A+1）｜ 前置：#50/#52/#53/#55/#56/#61 已落地
 
@@ -8,8 +8,9 @@
   Linux eBPF/BPF 探针。
 - **已定决策**：
   1. 页面 = **GUI 新增独立视图** `View::Resources`，与现有「调度」页（限额/节流）并存；
-  2. 探针 = **共享 `bpf-event/v1` 表 15 个 kind 全部在本仓实现**（当前仅
-     `sched.runqlat` 一个）；
+  2. 探针 = **共享 `bpf-event/v1` 表全部 kind 在本仓实现**（本档按 16 个设计：
+     2026-12-13 扩表 `blockio.error` 后；kind 数随共享表演进，**以实现时表为准**，
+     扩表走既有跨仓流程；当前仅 `sched.runqlat` 一个已实现）；
   3. 测试 = 三类全做：真实内核正确性测试方案 + 现有实现的更大测试矩阵 + 页面行为自动化。
 - **方案选择**：探针家族框架（A，非逐 kind 复制 B、非原始事件流 C）+ 四段式资源页（1）。
 
@@ -17,7 +18,7 @@
 
 | 层 | 改动 |
 | --- | --- |
-| monitor-linux `bpf/` | `runqlat.c` 迁入 `bpf/probes/<kind>.c`（15 个 C 模块）+ 共享头 `bpf/common.h`（本仓宏与 helper 声明，**仍零系统头文件**，避免 `-target bpf` 交叉包含问题） |
+| monitor-linux `bpf/` | `runqlat.c` 迁入 `bpf/probes/<kind>.c`（每 kind 一个 C 模块）+ 共享头 `bpf/common.h`（本仓宏与 helper 声明，**仍零系统头文件**，避免 `-target bpf` 交叉包含问题） |
 | monitor-linux `build.rs` | feature 触发时编译 `probes/*.c` 全部产出 `OUT_DIR/<kind>.o`；缺 clang 报可操作错误（已有） |
 | monitor-linux `src/ebpfprog/` | 扩展为探针框架：`registry.rs`（kind 注册表）+ 泛化 loader（按 kind 选 ELF/attach 点/解析器）；**复用已验证的纯逻辑**（门禁、log2 分桶、p99、契约自校验） |
 | monitor-app | 新增 `View::Resources`；视图模型抽到新模块 **`resources.rs`**（纯逻辑、不依赖 egui 渲染、可单测）——`app.rs` 已 5521 行，页面逻辑不再堆入 |
@@ -44,7 +45,7 @@
 kind → { 单位, 承载类别, C 模块, attach 点集合, 样本解析器 }。未知 kind →
 `unsupported + reason`（CLI/MCP/页面同一入口拒绝）。
 
-### 2.3 15 kind 语义表（按承载分两类）
+### 2.3 kind 语义表（按承载分两类，下表为 16 kind 全量）
 
 **延迟类 10 个**——log2 直方图 + p99（沿用 runqlat 口径，value=p99、完整直方图走
 artifact_ref，x-histogram-batch）：
@@ -61,12 +62,13 @@ artifact_ref，x-histogram-batch）：
 | irq.hardirq | irq:irq_handler_entry + irq_handler_exit | **CPU + irq 号（栈式）** | µs | 见 §3 P0-3 |
 | irq.softirq | irq:softirq_entry + irq_softirq_exit | **CPU + 类型（栈式）** | µs | 同上 |
 
-**计数类 5 个**——value=窗口总计数 + artifact 按 comm/pid/reason 的 **top-N 明细（N=10，可配）**：
+**计数类 6 个**——value=窗口总计数 + artifact 按 comm/pid/reason/dev 的 **top-N 明细（N=10，可配）**：
 
 | kind | 挂载点 | 单位 | 备注 |
 | --- | --- | --- | --- |
 | memory.oom | oom:oom_mark_init | count | 按 comm top-N |
 | memory.major_fault | 见 §3 P0-2（以对账为准绳） | count | 对账 /proc/vmstat pgmajfault |
+| blockio.error | block:block_bio_complete（error≠0 计数） | count | 坏盘预警（manage-agent#44 同表）；对账用注入档（dm-flakey/scsi_debug 已知错误数）或形状断言 |
 | net.tcp_retrans | kprobe tcp_retransmit_skb（或 tcp tracepoint） | count | 对账 /proc/net/netstat |
 | net.skb_drop | skb:kfree_skb | count | ≥5.17 读 reason 枚举；老内核降级调用点符号化并标注（manage-agent#22 同口径） |
 | sched.migrations | sched:sched_migrate_task | count | 按 comm/pid top-N |
@@ -146,7 +148,7 @@ artifact_ref，x-histogram-batch）：
 
 | 期 | 内容 |
 | --- | --- |
-| P1 骨架 | 探针框架泛化（runqlat 迁入）+ 资源页四段（归因/总览用现有采集即可用）+ 2 个代表 kind（延迟 `blockio.latency` 含 rq 字段降级、计数 `memory.oom`）+ 视图模型单测 + 契约段 |
+| P1 骨架 | 探针框架泛化（runqlat 迁入）+ 资源页四段（归因/总览用现有采集即可用）+ 3 个代表 kind（延迟 `blockio.latency` 含 rq 字段降级、计数 `blockio.error`、`memory.oom`）+ 视图模型单测 + 契约段 |
 | P2 调度+内存域 | wakeup_latency、vfs×4、direct_reclaim、major_fault（含 pgmajfault 对账）+ 对应用例 |
 | P3 网络+中断域 | tcp_retrans、skb_drop、migrations、irq×2 + 黄金向量全量 + CI privileged job 全量 |
 
@@ -162,7 +164,7 @@ artifact_ref，x-histogram-batch）：
 
 ## 9. 验收标准（总）
 
-- [ ] 15 kind 全部经框架实现，CLI/MCP/页面三面同口径，未知 kind 拒绝；
+- [ ] 共享表全部 kind（当前 16）经框架实现，CLI/MCP/页面三面同口径，未知 kind 拒绝；
 - [ ] 三个 P0 语义（rq 配对、major_fault 对账、irq CPU 维度）有真机对账/压测证据，
       达不到即降级 unsupported + reason（有记录）；
 - [ ] 资源页四段可用，视图模型单测 + 契约 e2e 段 + 真机目检清单全过；
