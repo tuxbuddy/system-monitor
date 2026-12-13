@@ -133,24 +133,46 @@ fn parse_leaf(leaf: &str) -> Option<(Runtime, Option<String>, Option<String>)> {
 /// - `/system.slice/docker-<id|name>.scope`（docker systemd driver）
 /// - `/system.slice/libpod-<id>.scope`（podman）
 /// - `/kubepods.slice/kubepods-<qos>.slice/kubepods-<qos>-pod<uid>.slice/cri-containerd-<id>.scope`
+/// - `/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-<qos>.slice/kubelet-kubepods-<qos>-pod<uid>.slice/cri-containerd-<id>.scope`
+///   （kubelet 跑在 systemd slice 里的包裹形态：kind / kubeadm systemd 驱动实测，#56）
 /// - `/kubepods/<qos>/pod<uid>/<id>`（kubelet cgroupfs driver）
+///
+/// systemd 驱动会把 Pod UUID 的 `-` 转义成 `_`，解析时还原为规范 UUID 形态。
 pub fn parse_cgroup_path(path: &str) -> Option<ContainerIdentity> {
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.is_empty() {
         return None;
     }
-    if segs[0] == "kubepods" || segs[0] == "kubepods.slice" {
+    // kubepods 层级定位：根下直挂（kubepods[.slice]）或 kubelet.slice 包裹形态
+    // （kubelet-kubepods.slice）。按层级内容找，不假设固定段位。
+    let kp = segs.iter().position(|s| {
+        let t = s.trim_end_matches(".slice");
+        t == "kubepods" || t.ends_with("-kubepods")
+    });
+    if let Some(kp) = kp {
         let mut id = ContainerIdentity { runtime: Runtime::Unknown, kubernetes: true, ..Default::default() };
-        if let Some(qos_seg) = segs.get(1) {
-            let q = qos_seg.trim_end_matches(".slice");
-            id.pod_qos = Some(q.rsplit('-').next().unwrap_or(q).to_string());
+        // 向下找 pod 段（可能没有 QoS 层：guaranteed 直挂形态）
+        let pod_idx = segs.iter().enumerate().skip(kp + 1).find_map(|(i, s)| {
+            let t = s.trim_end_matches(".slice");
+            (t.starts_with("pod") || t.contains("-pod")).then_some(i)
+        });
+        // QoS = pod 段的前一段（排除 pod 段自身与 kubepods 本层）
+        if let Some(pi) = pod_idx
+            && pi > kp + 1
+        {
+            let q = segs[pi - 1].trim_end_matches(".slice");
+            if !q.starts_with("pod") && !q.contains("-pod") {
+                id.pod_qos = Some(q.rsplit('-').next().unwrap_or(q).to_string());
+            }
         }
-        if let Some(pod_seg) = segs.get(2) {
-            let p = pod_seg.trim_end_matches(".slice");
-            if let Some(uid) = p.strip_prefix("pod") {
-                id.pod_uid = Some(uid.to_string());
-            } else if let Some(idx) = p.find("-pod") {
-                id.pod_uid = Some(p[idx + 4..].to_string());
+        if let Some(pi) = pod_idx {
+            let p = segs[pi].trim_end_matches(".slice");
+            let uid = p
+                .strip_prefix("pod")
+                .map(str::to_string)
+                .or_else(|| p.find("-pod").map(|idx| p[idx + 4..].to_string()));
+            if let Some(uid) = uid {
+                id.pod_uid = Some(uid.replace('_', "-"));
             }
         }
         if let Some(leaf) = segs.last()
@@ -518,7 +540,9 @@ fn should_descend(name: &str, under_root: bool) -> bool {
     if !under_root {
         return matches!(
             name,
-            "docker" | "moby" | "kubepods" | "kubepods.slice" | "system.slice" | "machine.slice" | "containers" | "lxc"
+            // kubelet.slice：kubelet 跑在 systemd slice 里时，kubepods 层级挂在
+            // kubelet.slice/kubelet-kubepods.slice 下（kind / kubeadm systemd 驱动，#56）
+            "docker" | "moby" | "kubepods" | "kubepods.slice" | "kubelet.slice" | "system.slice" | "machine.slice" | "containers" | "lxc"
         );
     }
     // 用户会话与 systemd 单元不是容器，跳过。
@@ -622,6 +646,47 @@ mod tests {
         assert!(ident.kubernetes);
         assert_eq!(ident.pod_uid.as_deref(), Some(uid));
         assert_eq!(ident.pod_qos.as_deref(), Some("burstable"));
+    }
+
+    /// #56：kind / kubeadm systemd 驱动的 kubelet.slice 包裹形态，
+    /// 且 systemd 把 UUID 的 `-` 转义成了 `_`（须还原为规范形态）。
+    #[test]
+    fn kubelet_slice_wrapped_kubepods_layout() {
+        let uid = "32663c2c-2a86-4fa9-ae36-283c08d29a50";
+        let path = "/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod32663c2c_2a86_4fa9_ae36_283c08d29a50.slice/cri-containerd-18bcf6ea4604e900a5fe2e3549b8ccd1a34da4e6a6b45d3afd1d1dec02ccc535.scope";
+        let ident = parse_cgroup_path(path).expect("应识别 kubelet 包裹形态");
+        assert!(ident.kubernetes);
+        assert_eq!(ident.pod_uid.as_deref(), Some(uid), "下划线须还原为规范 UUID");
+        assert_eq!(ident.pod_qos.as_deref(), Some("besteffort"));
+        assert_eq!(ident.runtime, Runtime::Containerd);
+        assert!(ident.container_id.is_some());
+
+        // 中间层目录不误判为容器
+        let mid = parse_cgroup_path("/kubelet.slice/kubelet-kubepods.slice").unwrap();
+        assert!(mid.kubernetes);
+        assert!(mid.container_id.is_none() && mid.container_name.is_none());
+    }
+
+    /// #56：扫描器整树集成——根白名单含 kubelet.slice，深度内能发现 Pod 容器。
+    #[test]
+    fn detect_at_finds_kubelet_slice_pods() {
+        let root = std::env::temp_dir().join(format!("sm-cgroup-{}", std::process::id()));
+        let pod_dir = root.join(
+            "kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/kubelet-kubepods-burstable-pod1a2b3c4d_1111_2222_3333_444455556666.slice",
+        );
+        let leaf = pod_dir.join("cri-containerd-abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.scope");
+        std::fs::create_dir_all(&leaf).expect("建假 cgroup 树");
+        let found = detect_at(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.len(), 1, "应恰发现一个容器：{:?}", found);
+        let c = &found[0];
+        assert_eq!(
+            c.identity.pod_uid.as_deref(),
+            Some("1a2b3c4d-1111-2222-3333-444455556666")
+        );
+        assert_eq!(c.identity.pod_qos.as_deref(), Some("burstable"));
+        assert!(c.identity.kubernetes);
+        assert_eq!(c.identity.runtime, Runtime::Containerd);
     }
 
     #[test]
