@@ -32,7 +32,10 @@ fn main() {
         return;
     }
     let want_tui = args.iter().any(|a| a == "--tui" || a == "--headless" || a == "-t");
-    let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+    // macOS 走 Cocoa（无 DISPLAY/WAYLAND_DISPLAY）；其余平台按环境变量判定。
+    let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("DISPLAY").is_some()
+        || cfg!(target_os = "macos");
     let tui = cfg!(not(feature = "gui")) || want_tui || !has_display;
     if tui {
         if let Err(e) = tui::run() {
