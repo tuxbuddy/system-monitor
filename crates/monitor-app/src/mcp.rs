@@ -1199,6 +1199,25 @@ impl Server {
                     Err(e) => Err(e.reason()),
                 }
             }
+            "ebpf_probe" => {
+                // 按 kind 运行探针（#61/P1）：kind 来自共享事件契约表。
+                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                if kind.trim().is_empty() {
+                    return Err("缺少 kind".to_string());
+                }
+                let secs = args
+                    .get("secs")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.min(u64::from(u32::MAX)) as u32)
+                    .unwrap_or(5);
+                match monitor_linux::ebpfprog::run_probe(kind, secs) {
+                    Ok(out) => Ok(out.to_json()),
+                    Err(e) if e.is_unsupported() => {
+                        Ok(json!({"state": "unsupported", "reason": e.reason()}))
+                    }
+                    Err(e) => Err(e.reason()),
+                }
+            }
             other => Err(format!("未知工具：{other}")),
         }
     }
@@ -1679,6 +1698,15 @@ fn tools() -> Vec<Value> {
             "按需运行 sched.runqlat eBPF 探针（真实 BPF 加载、限时窗口，需 ebpf feature 构建）。返回 state=ok（bpf-event/v1 事件 + 直方图 + artifact_ref）或 unsupported（能力位/租约/预算不满足 + reason，不伪造读数）。会挂载 sched tracepoint，策略级别 L2（与 probe_attach 同级）。",
             json!({"secs": {"type": "integer", "minimum": 1, "description": "限时窗口秒数（受 SM_EBPF_MAX_SECS 预算约束），默认 5"}}),
             &[],
+        ),
+        tool(
+            "ebpf_probe",
+            "按需运行指定 BPF 探针（ebpf feature 构建）：kind 取自共享事件契约表（sched.runqlat / blockio.latency / blockio.error / memory.oom）。返回 state=ok（bpf-event/v1 事件 + 直方图或 top-N 明细 + artifact_ref）或 unsupported（能力位/租约/预算/字段缺失 + reason，不伪造读数）。会挂载内核 tracepoint，策略级别 L2（与 probe_attach 同级）。",
+            json!({
+                "kind": {"type": "string"},
+                "secs": {"type": "integer", "minimum": 1, "description": "限时窗口秒数（受 SM_EBPF_MAX_SECS 预算约束），默认 5"},
+            }),
+            &["kind"],
         ),
     ]
 }
@@ -2549,6 +2577,42 @@ mod evidence_surface_tests {
             );
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #61/P1：ebpf_probe 的策略面（readonly 拒 L2）、未知 kind 拒绝与工具面注册。
+    #[test]
+    fn ebpf_probe_policy_and_unknown_kind() {
+        // readonly：L2 拒绝
+        let mut s = Server::new();
+        let r = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ebpf_probe","arguments":{"kind":"sched.runqlat","secs":1}}}"#,
+        );
+        assert_eq!(r["result"]["isError"], true);
+        let v: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v["error"], "policy_denied");
+        assert_eq!(v["required_level"], "L2");
+
+        // trusted：未知 kind ⇒ unsupported + reason（合法结论）
+        let mut s2 = Server::new();
+        s2.policy = PolicyMode::Trusted;
+        let r2 = call(
+            &mut s2,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ebpf_probe","arguments":{"kind":"no.such.kind"}}}"#,
+        );
+        assert_eq!(r2["result"]["isError"], false);
+        let v2 = payload(&r2);
+        assert_eq!(v2["state"], "unsupported", "{v2}");
+        assert!(
+            v2["reason"].as_str().unwrap_or("").contains("no.such.kind"),
+            "{v2}"
+        );
+
+        // 已注册进 tools() 面
+        let r3 = call(&mut s, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
+        let tools = r3["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "ebpf_probe"));
     }
 
     /// #61：ebpf_runqlat 的策略面（readonly 拒 L2）与 unsupported 结论面。

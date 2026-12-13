@@ -1,0 +1,475 @@
+//! 探针注册表：kind → 单位 / 承载 / attach 点 / 必填字段。
+//!
+//! 一份表驱动「CLI / MCP / 资源页」三面，避免三处各写一套 kind 清单。
+//!
+//! 字段偏移**不硬编码**：tracepoint 字段布局随内核版本变化（实测 7.0.14：
+//! `block_rq_issue` 无 rq 字段、`dev` 是 u32@8、`oom_mark_init` 已改名
+//! `mark_victim`、`comm` 常为 `__data_loc`）⇒ 运行时从 tracefs `format`
+//! 解析偏移并下发到 C 侧（见 `resolve_fields`）。
+
+use std::path::Path;
+
+/// 承载方式：延迟类（直方图 + p99）/ 计数类（总数 + top-N 明细）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Carrier {
+    Latency,
+    Count,
+}
+
+/// 一个 attach 点（tracepoint 类别 + 事件名）。
+///
+/// `alt_event`：同类别下的候选事件名（如 oom:oom_mark_init 改名 oom:mark_victim），
+/// 用户态按 tracefs 里实际存在的那个选中并 attach。
+#[derive(Clone, Copy, Debug)]
+pub struct Attach {
+    pub category: &'static str,
+    pub event: &'static str,
+    pub alt_event: Option<&'static str>,
+}
+
+/// 字段名 → 偏移（用户态从 tracefs format 解析）。
+pub type FieldMap = std::collections::HashMap<String, usize>;
+
+/// 探针特有前置条件（字段级能力探测）。
+#[derive(Clone, Copy, Debug)]
+pub enum Precondition {
+    /// tracefs 的 format 文件里必须出现该字段（如 block_rq_issue 的 rq）。
+    TracefsField {
+        category: &'static str,
+        event: &'static str,
+        field: &'static str,
+    },
+}
+
+/// 已实现的探针标识（决定 ELF 取用）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProbeId {
+    Runqlat,
+    BlockioLatency,
+    BlockioError,
+    MemoryOom,
+}
+
+/// 一个 kind 的完整描述。
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeSpec {
+    pub kind: &'static str,
+    pub carrier: Carrier,
+    pub unit: &'static str,
+    pub id: ProbeId,
+    pub attaches: &'static [Attach],
+    pub precondition: Option<Precondition>,
+    /// 必需字段名（缺任一 ⇒ 该内核不支持此探针 ⇒ unsupported 降级）。
+    pub requires: &'static [&'static str],
+}
+
+/// P1 期间已实现的 kind（后续期按共享表演进追加）。
+pub const SPECS: &[ProbeSpec] = &[ProbeSpec {
+    kind: "sched.runqlat",
+    carrier: Carrier::Latency,
+    unit: "nanoseconds",
+    id: ProbeId::Runqlat,
+    attaches: &[
+        Attach {
+            category: "sched",
+            event: "sched_wakeup",
+            alt_event: None,
+        },
+        Attach {
+            category: "sched",
+            event: "sched_switch",
+            alt_event: None,
+        },
+    ],
+    precondition: None,
+    // sched_* 偏移跨内核稳定（实测 7.0.14：pid@24 / next_pid@56），无需动态解析
+    requires: &["pid", "next_pid"],
+}, ProbeSpec {
+    kind: "blockio.latency",
+    carrier: Carrier::Latency,
+    unit: "microseconds",
+    id: ProbeId::BlockioLatency,
+    attaches: &[
+        Attach {
+            category: "block",
+            event: "block_rq_issue",
+            alt_event: None,
+        },
+        Attach {
+            category: "block",
+            event: "block_rq_complete",
+            alt_event: None,
+        },
+    ],
+    // rq 字段缺失 ⇒ 降级（并发同扇区/拆分合并下 (dev,sector) 会错配）
+    precondition: Some(Precondition::TracefsField {
+        category: "block",
+        event: "block_rq_issue",
+        field: "rq",
+    }),
+    requires: &["rq"],
+}, ProbeSpec {
+    kind: "blockio.error",
+    carrier: Carrier::Count,
+    unit: "count",
+    id: ProbeId::BlockioError,
+    attaches: &[Attach {
+        category: "block",
+        event: "block_bio_complete",
+        alt_event: None,
+    }],
+    precondition: Some(Precondition::TracefsField {
+        category: "block",
+        event: "block_bio_complete",
+        field: "error",
+    }),
+    requires: &["error"],
+}, ProbeSpec {
+    kind: "memory.oom",
+    carrier: Carrier::Count,
+    unit: "count",
+    id: ProbeId::MemoryOom,
+    // 老内核 oom_mark_init，新内核 mark_victim（实测 7.0.14 只有后者）
+    attaches: &[Attach {
+        category: "oom",
+        event: "oom_mark_init",
+        alt_event: Some("mark_victim"),
+    }],
+    precondition: None,
+    requires: &["pid"],
+}];
+
+pub fn specs() -> &'static [ProbeSpec] {
+    SPECS
+}
+
+pub fn spec_for(kind: &str) -> Option<&'static ProbeSpec> {
+    SPECS.iter().find(|s| s.kind == kind)
+}
+
+/// 取探针 ELF 字节（构建期由 build.rs 编译进 OUT_DIR）。
+///
+/// 仅 `ebpf` feature 下存在：feature 关闭时 build.rs 不编译 C，目标文件不存在，
+/// `include_bytes!` 会直接编译失败。
+#[cfg(feature = "ebpf")]
+pub fn elf_bytes(id: ProbeId) -> &'static [u8] {
+    match id {
+        ProbeId::Runqlat => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/runqlat.o"))
+        }
+        ProbeId::BlockioLatency => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/blockio_latency.o"))
+        }
+        ProbeId::BlockioError => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/blockio_error.o"))
+        }
+        ProbeId::MemoryOom => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/memory_oom.o"))
+        }
+    }
+}
+
+/// 解析 tracefs 的 format 文件 → 字段名 → 偏移。
+///
+/// format 行形如（字段间以 TAB 分隔）：
+/// field:unsigned int nr_sector; TAB offset:24; TAB size:4; TAB signed:0;
+/// 解析失败即不收录该字段（不猜偏移）。
+pub fn parse_format_offsets(text: &str) -> FieldMap {
+    let mut out = FieldMap::new();
+    for line in text.lines() {
+        // 真实行：\tfield:<类型> <名字>;<TAB>offset:<n>;<TAB>size:<n>;...
+        let Some((_, rest)) = line.split_once("field:") else {
+            continue;
+        };
+        let Some((decl, after)) = rest.split_once(';') else {
+            continue;
+        };
+        // 字段名 = 声明里最后一个空白分隔的 token（去掉 [N] 数组后缀）
+        let name = decl.split_whitespace().last().unwrap_or("").trim();
+        let name = name.split('[').next().unwrap_or(name);
+        if name.is_empty() {
+            continue;
+        }
+        let Some(off) = after.split("offset:").nth(1) else {
+            continue;
+        };
+        let Some((off_str, _)) = off.split_once(';') else {
+            continue;
+        };
+        if let Ok(v) = off_str.trim().parse::<usize>() {
+            out.insert(name.to_string(), v);
+        }
+    }
+    out
+}
+
+/// 在 tracefs 里选出实际存在的事件名（event 或 alt_event）。
+pub fn resolve_event(root: &Path, a: &Attach) -> Option<String> {
+    for cand in [Some(a.event), a.alt_event].into_iter().flatten() {
+        if root
+            .join("events")
+            .join(a.category)
+            .join(cand)
+            .join("format")
+            .exists()
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+/// 解析探针所需字段的偏移（跨内核安全的唯一来源）。
+///
+/// 返回 `(事件名, 偏移表)` 列表；缺必需字段 ⇒ Err(reason) ⇒ 上层降级 unsupported。
+pub fn resolve_fields(root: &Path, spec: &ProbeSpec) -> Result<Vec<(String, FieldMap)>, String> {
+    let mut out = Vec::new();
+    for a in spec.attaches {
+        let event = resolve_event(root, a).ok_or_else(|| {
+            format!(
+                "tracefs 无事件 {}:{}（候选 {:?}）——该内核不提供此探针",
+                a.category, a.event, a.alt_event
+            )
+        })?;
+        let path = root
+            .join("events")
+            .join(a.category)
+            .join(&event)
+            .join("format");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("读不到 tracefs 字段描述 {}：{e}", path.display()))?;
+        let fields = parse_format_offsets(&text);
+        out.push((event, fields));
+    }
+    // 必需字段按**所有 attach 事件的字段并集**判定：
+    // 配对键可能分散在两个事件（如 runqlat：wakeup 的 pid + switch 的 next_pid）。
+    let mut merged = FieldMap::new();
+    for (_, fields) in &out {
+        for (k, v) in fields {
+            merged.entry(k.clone()).or_insert(*v);
+        }
+    }
+    for req in spec.requires {
+        if !merged.contains_key(*req) {
+            return Err(format!(
+                "tracefs 事件缺少字段 {req}（该内核/回移端口不支持）——按契约降级，不产出可能错配的读数"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// 前置条件检查：字段级能力探测（缺字段 ⇒ 降级，不产出错数据）。
+///
+/// 保留给只需「字段是否存在」的场景；偏移解析走 `resolve_fields`。
+pub fn check_precondition_at(root: &Path, spec: &ProbeSpec) -> Result<(), String> {
+    let Some(Precondition::TracefsField {
+        category,
+        event,
+        field,
+    }) = spec.precondition
+    else {
+        return Ok(());
+    };
+    let path = root.join("events").join(category).join(event).join("format");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读不到 tracefs 字段描述 {}：{e}", path.display()))?;
+    let fields = parse_format_offsets(&text);
+    if fields.contains_key(field) {
+        Ok(())
+    } else {
+        Err(format!(
+            "tracefs 事件 {category}:{event} 无字段 {field}（内核/回移端口不支持）——按契约降级，不产出可能错配的读数"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_for_known_and_unknown() {
+        assert!(spec_for("sched.runqlat").is_some());
+        assert!(spec_for("blockio.latency").is_some());
+        assert!(spec_for("no.such.kind").is_none());
+        assert!(spec_for("").is_none());
+    }
+
+    #[test]
+    fn runqlat_spec_shape() {
+        let s = spec_for("sched.runqlat").unwrap();
+        assert_eq!(s.carrier, Carrier::Latency);
+        assert_eq!(s.unit, "nanoseconds");
+        assert_eq!(s.attaches.len(), 2);
+        assert!(s.precondition.is_none());
+        assert_eq!(s.requires, &["pid", "next_pid"]);
+    }
+
+    #[test]
+    fn parses_format_offsets() {
+        let text = "\tfield:unsigned short common_type;\toffset:0;\tsize:2;\tsigned:0;\n\tfield:dev_t dev;\toffset:8;\tsize:4;\tsigned:0;\n\tfield:unsigned int nr_sector;\toffset:24;\tsize:4;\tsigned:0;\n\tfield:char rwbs[10];\toffset:34;\tsize:10;\tsigned:0;\n";
+        let f = parse_format_offsets(text);
+        assert_eq!(f.get("dev"), Some(&8));
+        assert_eq!(f.get("nr_sector"), Some(&24));
+        assert_eq!(f.get("rwbs"), Some(&34), "数组字段名应去掉 [N] 后缀");
+        assert_eq!(f.get("common_type"), Some(&0));
+        assert_eq!(f.get("rq"), None);
+    }
+
+    #[test]
+    fn resolve_fields_requires_missing_field_to_fail() {
+        let dir = std::env::temp_dir().join(format!("sm-reg2-{}", std::process::id()));
+        let ev = dir.join("events/block/block_rq_issue");
+        std::fs::create_dir_all(&ev).unwrap();
+        std::fs::write(
+            ev.join("format"),
+            "field:unsigned int dev;\toffset:8;\tsize:4;\tsigned:0;\n",
+        )
+        .unwrap();
+        let spec = ProbeSpec {
+            kind: "blockio.latency",
+            carrier: Carrier::Latency,
+            unit: "microseconds",
+            id: ProbeId::Runqlat,
+            attaches: &[Attach {
+                category: "block",
+                event: "block_rq_issue",
+                alt_event: None,
+            }],
+            precondition: None,
+            requires: &["rq"],
+        };
+        let e = resolve_fields(&dir, &spec).expect_err("缺 rq 必须降级");
+        assert!(e.contains("rq"), "{e}");
+        // 必需字段分散在两个事件时（并集）应通过
+        let spec_split = ProbeSpec {
+            attaches: &[
+                Attach {
+                    category: "block",
+                    event: "block_rq_issue",
+                    alt_event: None,
+                },
+                Attach {
+                    category: "block",
+                    event: "block_rq_complete",
+                    alt_event: None,
+                },
+            ],
+            requires: &["dev", "sector"],
+            ..spec
+        };
+        let ev2 = dir.join("events/block/block_rq_complete");
+        std::fs::create_dir_all(&ev2).unwrap();
+        std::fs::write(
+            ev2.join("format"),
+            "field:unsigned int sector;\toffset:16;\tsize:8;\tsigned:0;\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_fields(&dir, &spec_split).is_ok(),
+            "字段分散在两个 attach 事件时应按并集判定"
+        );
+        // 事件不存在也要降级
+        let spec2 = ProbeSpec {
+            attaches: &[Attach {
+                category: "oom",
+                event: "no_such_event",
+                alt_event: None,
+            }],
+            requires: &[],
+            ..spec
+        };
+        assert!(resolve_fields(&dir, &spec2).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_event_prefers_alt_when_primary_missing() {
+        let dir = std::env::temp_dir().join(format!("sm-reg3-{}", std::process::id()));
+        let ev = dir.join("events/oom/mark_victim");
+        std::fs::create_dir_all(&ev).unwrap();
+        std::fs::write(
+            ev.join("format"),
+            "field:int pid;\toffset:8;\tsize:4;\tsigned:1;\n",
+        )
+        .unwrap();
+        let a = Attach {
+            category: "oom",
+            event: "oom_mark_init",
+            alt_event: Some("mark_victim"),
+        };
+        assert_eq!(resolve_event(&dir, &a).as_deref(), Some("mark_victim"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blockio_latency_requires_rq_field() {
+        let s = spec_for("blockio.latency").expect("应已注册");
+        assert_eq!(s.carrier, Carrier::Latency);
+        assert_eq!(s.unit, "microseconds");
+        assert_eq!(s.attaches.len(), 2);
+        assert!(matches!(
+            s.precondition,
+            Some(Precondition::TracefsField { field: "rq", .. })
+        ));
+        assert_eq!(s.requires, &["rq"]);
+    }
+
+    #[test]
+    fn count_kinds_registered() {
+        let e = spec_for("blockio.error").expect("blockio.error 应已注册");
+        assert_eq!(e.carrier, Carrier::Count);
+        assert_eq!(e.unit, "count");
+        assert_eq!(e.requires, &["error"]);
+        let o = spec_for("memory.oom").expect("memory.oom 应已注册");
+        assert_eq!(o.carrier, Carrier::Count);
+        assert_eq!(o.unit, "count");
+        // oom 事件跨内核改名：候选必须带上 mark_victim
+        assert_eq!(o.attaches[0].alt_event, Some("mark_victim"));
+    }
+
+    #[test]
+    fn precondition_detects_missing_field() {
+        let dir = std::env::temp_dir().join(format!("sm-reg-{}", std::process::id()));
+        let ev = dir.join("events/block/block_rq_issue");
+        std::fs::create_dir_all(&ev).unwrap();
+        // 真实 format 行形态：field:<类型> <名>;<TAB>offset:<n>;…
+        std::fs::write(
+            ev.join("format"),
+            "field:unsigned int dev;\toffset:8;\tsize:4;\tsigned:0;\n\
+             field:unsigned int sector;\toffset:16;\tsize:8;\tsigned:0;\n",
+        )
+        .unwrap();
+        let spec = ProbeSpec {
+            kind: "blockio.latency",
+            carrier: Carrier::Latency,
+            unit: "microseconds",
+            id: ProbeId::Runqlat,
+            attaches: &[],
+            precondition: Some(Precondition::TracefsField {
+                category: "block",
+                event: "block_rq_issue",
+                field: "rq",
+            }),
+            requires: &[],
+        };
+        let e = check_precondition_at(&dir, &spec).expect_err("缺 rq 字段必须降级");
+        assert!(e.contains("rq"), "{e}");
+        std::fs::write(
+            ev.join("format"),
+            "field:unsigned long rq;\toffset:64;\tsize:8;\tsigned:0;\n",
+        )
+        .unwrap();
+        assert!(check_precondition_at(&dir, &spec).is_ok());
+        std::fs::remove_file(ev.join("format")).unwrap();
+        assert!(check_precondition_at(&dir, &spec).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_precondition_always_ok() {
+        let spec = spec_for("sched.runqlat").unwrap();
+        assert!(check_precondition_at(Path::new("/nonexistent"), spec).is_ok());
+    }
+}

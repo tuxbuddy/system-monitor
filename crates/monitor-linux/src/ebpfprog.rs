@@ -1,7 +1,9 @@
-//! `ebpf` feature（issue #53）：按需 / 限时窗口的 `sched.runqlat` 探针。
+//! `ebpf` feature（issue #53）：按需 / 限时窗口的内核探针家族。
 //!
-//! 纯逻辑（分桶、p99、预算、租约与能力位门禁）常编译、单测随 CI 跑；
+//! 纯逻辑（分桶、p99、预算、租约与能力位门禁、kind 注册表）常编译、单测随 CI 跑；
 //! Aya 加载与挂载在 `loader` 子模块（仅 `ebpf` feature 编译，需要 clang）。
+//!
+//! kind 清单与字段解析见 `registry`（单一真相：CLI / MCP / 资源页都从那里取）。
 //!
 //! 口径（与 docs/probe-ownership.md 一致）：
 //! - 默认不常驻：一次调用 = 一个限时窗口（`SM_EBPF_MAX_SECS` 上限）；
@@ -13,6 +15,8 @@
 use serde_json::{Value, json};
 
 use crate::{ebpf, probelease};
+
+pub mod registry;
 
 /// 直方图分桶数：桶 i 覆盖 [2^i, 2^(i+1)-1] ns，`le_i = 2^(i+1)-1`（i ≤ 62）。
 pub const BUCKET_COUNT: usize = 63;
@@ -26,6 +30,24 @@ pub enum RunqlatError {
     Unsupported(String),
     /// 加载 / 挂载 / 读取等内部失败（环境问题，非「不支持」）。
     Internal(String),
+}
+
+/// top-N 聚合：按计数降序取前 n（并列按 key 字典序，保证可复现）。
+pub fn count_top_n(m: &std::collections::HashMap<String, u64>, n: usize) -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = m.iter().map(|(k, c)| (k.clone(), *c)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v.truncate(n);
+    v
+}
+
+/// 计数类聚合键：任务名（dev=0 时）；带设备号时 `comm:dev<N>`。
+pub fn count_key(comm: &str, dev: u32) -> String {
+    let name = if comm.trim().is_empty() { "unknown" } else { comm.trim() };
+    if dev == 0 {
+        name.to_string()
+    } else {
+        format!("{name}:dev{dev}")
+    }
 }
 
 impl RunqlatError {
@@ -162,25 +184,149 @@ pub fn check_capability() -> Result<(), RunqlatError> {
     Ok(())
 }
 
-/// 跑一个限时窗口的 sched.runqlat。
+/// 跑一个限时窗口的探针（按 kind 查注册表）。
 ///
-/// 门禁顺序：预算（纯本地、可确定性断言）→ 能力位 → 租约 → 采集。
-pub fn run_runqlat(secs: u32) -> Result<RunqlatResult, RunqlatError> {
+/// 门禁顺序：**预算 → 能力位 → 租约 → 字段解析 → 采集**。
+/// 预算最先（纯本地、可确定性断言）；字段解析失败（该内核缺必需字段）同样按
+/// unsupported 降级，**不产出可能错配的读数**。
+pub fn run_probe(kind: &str, secs: u32) -> Result<ProbeOutcome, RunqlatError> {
+    let spec = registry::spec_for(kind).ok_or_else(|| {
+        RunqlatError::Unsupported(format!(
+            "未知探针 kind：{kind}（已实现：{}）",
+            registry::specs()
+                .iter()
+                .map(|s| s.kind)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })?;
     let limits = check_budget(secs)?;
     check_capability()?;
     if let Some(r) = lease_conflict() {
         return Err(RunqlatError::Unsupported(r));
     }
-    collect(secs, &limits)
+    let root = ebpf::tracefs_root().ok_or_else(|| {
+        RunqlatError::Unsupported(
+            "tracefs 未挂载：无法读取事件字段描述，探针不可用".to_string(),
+        )
+    })?;
+    let fields = registry::resolve_fields(&root, spec).map_err(RunqlatError::Unsupported)?;
+    match spec.carrier {
+        registry::Carrier::Latency => {
+            let r = collect_latency(spec, &fields, secs, &limits)?;
+            Ok(ProbeOutcome::Latency(r))
+        }
+        registry::Carrier::Count => {
+            let r = collect_count(spec, &fields, secs, &limits)?;
+            Ok(ProbeOutcome::Count(r))
+        }
+    }
+}
+
+/// 既有入口保持不变（#61 交付面）：等价 `run_probe("sched.runqlat", secs)`。
+pub fn run_runqlat(secs: u32) -> Result<RunqlatResult, RunqlatError> {
+    match run_probe("sched.runqlat", secs)? {
+        ProbeOutcome::Latency(r) => Ok(r),
+        ProbeOutcome::Count(_) => Err(RunqlatError::Internal(
+            "sched.runqlat 的承载类型不是延迟类".to_string(),
+        )),
+    }
+}
+
+/// 计数类探针结果：总数 + top-N 明细（artifact 承载明细）。
+#[derive(Debug, Clone)]
+pub struct CountResult {
+    /// kind（与注册表一致）。
+    pub kind: String,
+    /// 窗口内计数总和（事件 value = 计数类即增量）。
+    pub count: u64,
+    /// 读到的事件总数（采样前）。
+    pub observed: u64,
+    pub sample_rate: u32,
+    pub dropped: u64,
+    pub duration_secs: u32,
+    pub budget_hit: bool,
+    /// top-N 聚合键（comm / comm:dev …）与计数，降序。
+    pub top: Vec<(String, u64)>,
+    pub artifact_ref: String,
+    pub event: Value,
+}
+
+impl CountResult {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "state": "ok",
+            "event": self.event,
+            "counts": {
+                "count": self.count,
+                "observed": self.observed,
+                "sample_rate": self.sample_rate,
+                "dropped": self.dropped,
+                "duration_secs": self.duration_secs,
+                "budget_hit": self.budget_hit,
+                "top": self.top.iter().map(|(k, c)| json!({"key": k, "count": c})).collect::<Vec<_>>(),
+            },
+            "artifact_ref": self.artifact_ref,
+        })
+    }
+}
+
+/// 探针产出（按承载分类）。
+#[derive(Debug, Clone)]
+pub enum ProbeOutcome {
+    Latency(RunqlatResult),
+    Count(CountResult),
+}
+
+impl ProbeOutcome {
+    pub fn to_json(&self) -> Value {
+        match self {
+            ProbeOutcome::Latency(r) => r.to_json(),
+            ProbeOutcome::Count(r) => r.to_json(),
+        }
+    }
 }
 
 #[cfg(feature = "ebpf")]
-fn collect(secs: u32, limits: &ebpf::ResourceLimits) -> Result<RunqlatResult, RunqlatError> {
-    loader::collect(secs, limits)
+fn collect_latency(
+    spec: &registry::ProbeSpec,
+    fields: &[(String, registry::FieldMap)],
+    secs: u32,
+    limits: &ebpf::ResourceLimits,
+) -> Result<RunqlatResult, RunqlatError> {
+    loader::collect_latency(spec, fields, secs, limits)
 }
 
 #[cfg(not(feature = "ebpf"))]
-fn collect(_secs: u32, _limits: &ebpf::ResourceLimits) -> Result<RunqlatResult, RunqlatError> {
+fn collect_latency(
+    _spec: &registry::ProbeSpec,
+    _fields: &[(String, registry::FieldMap)],
+    _secs: u32,
+    _limits: &ebpf::ResourceLimits,
+) -> Result<RunqlatResult, RunqlatError> {
+    Err(RunqlatError::Unsupported(
+        "本构建未启用 ebpf feature（用 --features ebpf 重新构建后可用真实 BPF 加载路径）"
+            .to_string(),
+    ))
+}
+
+#[cfg(feature = "ebpf")]
+fn collect_count(
+    spec: &registry::ProbeSpec,
+    fields: &[(String, registry::FieldMap)],
+    secs: u32,
+    limits: &ebpf::ResourceLimits,
+) -> Result<CountResult, RunqlatError> {
+    loader::collect_count(spec, fields, secs, limits)
+}
+
+#[cfg(not(feature = "ebpf"))]
+fn collect_count(
+    _spec: &registry::ProbeSpec,
+    _fields: &[(String, registry::FieldMap)],
+    _secs: u32,
+    _limits: &ebpf::ResourceLimits,
+) -> Result<CountResult, RunqlatError> {
     Err(RunqlatError::Unsupported(
         "本构建未启用 ebpf feature（用 --features ebpf 重新构建后可用真实 BPF 加载路径）"
             .to_string(),
@@ -299,6 +445,25 @@ mod tests {
                 assert!(!e.reason().trim().is_empty(), "unsupported 必须带原因");
             }
         }
+    }
+
+    #[test]
+    fn count_top_n_sorts_desc_and_limits() {
+        let mut m: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        *m.entry("a".into()).or_default() += 3;
+        *m.entry("b".into()).or_default() += 9;
+        *m.entry("c".into()).or_default() += 5;
+        let top = count_top_n(&m, 2);
+        assert_eq!(top, vec![("b".to_string(), 9), ("c".to_string(), 5)]);
+        assert_eq!(count_top_n(&m, 10).len(), 3);
+        assert!(count_top_n(&std::collections::HashMap::new(), 5).is_empty());
+    }
+
+    #[test]
+    fn count_key_is_comm_and_dev() {
+        assert_eq!(count_key("nginx", 0), "nginx");
+        assert_eq!(count_key("nginx", 8), "nginx:dev8");
+        assert_eq!(count_key("", 0), "unknown");
     }
 
     #[test]

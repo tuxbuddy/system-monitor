@@ -76,6 +76,11 @@ tracefs probe-helper）时的口径。**这是两侧的约定，不是单方面�
 - kind 命名表（两侧同一份）：`sched.runqlat`（nanoseconds）、
   `blockio.latency`（microseconds）、`net.tcp_retrans`（count）、
   `memory.oom`（count）。
+- **P1 已实现 kind**（本仓侧，issue #61）：`sched.runqlat`、`blockio.latency`、
+  `blockio.error`、`memory.oom`——清单以
+  `monitor_linux::ebpfprog::registry::SPECS` 为**单一真相**，CLI / MCP / 资源页三面同源；
+  本仓的 blockio 用 **rq 指针配对**（禁用 (dev,sector)，见 manage-agent#46），
+  该内核无 `rq` 字段时按 unsupported 降级，**不产出可能错配的读数**。
 - 直方图桶定义共享：`buckets[]` 的 `le` 严格升序、`count` 为累计值且不回退。
 - **直方图批次承载方式（manage-agent#19 第 3 条的书面结论）**：延迟类批次以
   「单值代表 + 产物引用」承载 —— `value` = 代表分位（**p99**，桶上界近似，保守不夸大），
@@ -130,5 +135,8 @@ tracefs probe-helper）时的口径。**这是两侧的约定，不是单方面�
   stale 六种路径）；**与 manage-agent 写入端的联调未做**（写入端未落地，manage-agent#20）。
 - Go 侧真实 ebpf-sensor 尚未落地（manage-agent#1）；当前只有本仓的 Go 参考实现与
   黄金向量作为一致性基线。
+- 探针字段语义（rq 缺失场景）：已验证走 unsupported 降级（真机 kernel 7.0.14 的
+  `block_rq_issue` 无 rq 字段）；**真实坏盘注入（blockio.error > 0）未实测**，
+  列入手工清单（见 `docs/superpowers/specs/2026-12-13-resource-manager-and-ebpf-probes-design.md` §8）。
 - 多内核矩阵（4.18 / 4.19 / 5.4 / 5.8+）上的**双侧一致性**尚未实测：
   本仓的 Rust 侧探测已在容器内 Linux 环境跑通，跨内核一致性依赖 manage-agent#1。
