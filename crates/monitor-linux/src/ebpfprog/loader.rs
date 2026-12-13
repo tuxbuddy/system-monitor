@@ -312,6 +312,13 @@ fn prog_name_for(event: &str) -> &'static str {
         "sys_exit_fsync" => "on_exit_fsync",
         "sys_enter_fdatasync" => "on_enter_fdatasync",
         "sys_exit_fdatasync" => "on_exit_fdatasync",
+        "tcp_retransmit_skb" => "on_retransmit",
+        "kfree_skb" => "on_kfree_skb",
+        "sched_migrate_task" => "on_migrate_task",
+        "irq_handler_entry" => "on_irq_entry",
+        "irq_handler_exit" => "on_irq_exit",
+        "softirq_entry" => "on_softirq_entry",
+        "softirq_exit" => "on_softirq_exit",
         "block_rq_issue" => "on_rq_issue",
         "block_rq_complete" => "on_rq_complete",
         "block_bio_complete" => "on_bio_complete",
@@ -321,7 +328,7 @@ fn prog_name_for(event: &str) -> &'static str {
 }
 
 /// offsets map 的键 → 字段名（与 bpf/common.h 的 OFF_* 一致）。
-const OFFSET_KEYS: [(u32, &str); 7] = [
+const OFFSET_KEYS: [(u32, &str); 10] = [
     (0, "rq"),
     (1, "dev"),
     (2, "error"),
@@ -330,6 +337,12 @@ const OFFSET_KEYS: [(u32, &str); 7] = [
     (5, "nr_sector"),
     // tracepoint 通用「触发者 pid」（字段名各事件不同：vmscan 只有 common_pid）
     (6, "common_pid"),
+    // skb_drop_reason 枚举（skb:kfree_skb，≥5.17）
+    (7, "reason"),
+    // irq 号（irq:irq_handler_* 事件）
+    (8, "irq"),
+    // softirq 向量号（irq:softirq_* 事件的字段名是 vec，不是 irq）
+    (9, "vec"),
 ];
 
 /// 把解析出的字段偏移写入 BPF map（0 = 该字段不存在）。
