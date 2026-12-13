@@ -12,7 +12,9 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::FromRawFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -524,6 +526,8 @@ fn open_pipe(path: &Path) -> std::io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// 对端 uid：Linux 用 SO_PEERCRED；其它平台无该机制 ⇒ None（保守拒绝）。
+#[cfg(target_os = "linux")]
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
@@ -537,6 +541,12 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
         )
     };
     if rc == 0 { Some(cred.uid) } else { None }
+}
+
+/// 非 Linux（macOS 等）：没有 SO_PEERCRED，拿不到对端 uid ⇒ 拒绝连接。
+#[cfg(not(target_os = "linux"))]
+fn peer_uid(_stream: &UnixStream) -> Option<u32> {
+    None
 }
 
 fn peer_allowed(stream: &UnixStream, allowed: Option<u32>) -> bool {
