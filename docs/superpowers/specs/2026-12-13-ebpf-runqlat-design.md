@@ -73,5 +73,5 @@
 - 仅 64 位；tracepoint 固定偏移不做 CO-RE；v1 只支持 ringbuf（内核 ≥5.8），
   perfbuf 降级与 32 位对齐为后续；
 - 正向路径（特权环境）证据见 issue #53 验收评论；
-- MCP 工具面接入（让 AI 经 MCP 按需取 runqlat）与更多探针（blockio.latency 等）
-  为后续单。
+- MCP 工具面接入已由 issue #61 落地（`ebpf_runqlat`，L2 定级与 probe_attach 同级，
+  unsupported 走 Ok + state 字段）；更多探针（blockio.latency 等）仍为后续。

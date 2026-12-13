@@ -17,6 +17,8 @@
      未冲突符号不误拦 / expired 放行 / invalid fail closed / stale 放行。
  10. ebpf feature（#53）：容器内无 tracefs ⇒ ebpf-runqlat 必须报
      state=unsupported + 原因（不伪造能力），退出码 0（unsupported 是合法结论）。
+ 11. MCP 面（#61）：readonly 下 ebpf_runqlat 被策略拒绝（L2，与 probe_attach 同级）；
+     trusted 下返回 state=unsupported + reason（能力位门禁，不伪造读数）。
 """
 
 import json
@@ -211,6 +213,13 @@ def main():
                               {"kind": "kprobe", "symbol": "vfs_read"}, expect_error=True)
             txt = json.dumps(att, ensure_ascii=False)
             check("失效租约不再拦截挂载", is_err and "probe.lease" not in txt, txt[:300])
+
+            # ---- MCP 面（#61）：trusted 下 ebpf_runqlat 走能力位门禁 ----
+            er, er_err = rpc(proc2, 50, "ebpf_runqlat", {"secs": 1})
+            check("MCP ebpf_runqlat（trusted）返回 state=unsupported + reason",
+                  (not er_err) and er.get("state") == "unsupported"
+                  and bool(str(er.get("reason") or "").strip()),
+                  json.dumps(er, ensure_ascii=False)[:300])
         finally:
             proc2.terminate()
             try:
@@ -232,6 +241,12 @@ def main():
               bool(str(erun.get("reason") or "").strip()), str(erun)[:300])
         check("unsupported 退出码为 0（合法结论而非崩溃）",
               r.returncode == 0, f"rc={r.returncode} {(r.stdout + r.stderr)[:200]}")
+
+        # ---- MCP 面（#61）：readonly 下 L2 策略拒绝（挂载真实 tracepoint）----
+        denied, is_denied = rpc(proc, 51, "ebpf_runqlat", {"secs": 1}, expect_error=True)
+        dtxt = json.dumps(denied, ensure_ascii=False)
+        check("readonly 下 ebpf_runqlat 被策略拒绝（L2，与 probe_attach 同级）",
+              is_denied and "policy_denied" in dtxt and "L2" in dtxt, dtxt[:300])
 
         # 容器 / Pod 观测（#42）：形状 + 证据契约 + 命名空间视图的诚实说明
         cont, _ = rpc(proc, 30, "container_list", {})
