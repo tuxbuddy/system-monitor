@@ -317,321 +317,12 @@ pub struct CpuManagerApp {
     /// 上次容器采样时刻（用于两次采样的时间差）。
     containers_prev_at: Option<std::time::Instant>,
     /// PSI 压力（资源页总览条用；不可用时 None，不显示 0 冒充）。
-    psi_cpu_some10: Option<f64>,
-    psi_mem_some10: Option<f64>,
-    psi_io_some10: Option<f64>,
-    /// 两次容器采样的间隔秒数（无上次采样 ⇒ 0）。
-    fn containers_interval_secs(&self) -> f64 {
-        self.containers_prev_at
-            .map(|t| t.elapsed().as_secs_f64())
-            .unwrap_or(0.0)
-    }
-
-    /// 资源管理器页：压力总览 / 归因表 / 深度信号面板 / 容器占比。
-    fn resources_view(&mut self, ui: &mut egui::Ui) {
-        // ---- 段 1：压力总览条（PSI + 瓶颈）----
-        egui::Frame::NONE
-            .fill(theme::tint(theme::TEXT_SEC, 0.08))
-            .corner_radius(6)
-            .inner_margin(Margin::symmetric(10, 7))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (label, v) in [
-                        ("CPU", self.psi_cpu_some10),
-                        ("内存", self.psi_mem_some10),
-                        ("IO", self.psi_io_some10),
-                    ] {
-                        ui.label(RichText::new(label).size(12.0).color(theme::TEXT_SEC));
-                        ui.label(
-                            RichText::new(match v {
-                                Some(x) => format!("{x:.1}%"),
-                                None => "n/a".to_string(),
-                            })
-                            .size(12.0)
-                            .color(if v.unwrap_or(0.0) > 20.0 {
-                                theme::WARNING
-                            } else {
-                                theme::TEXT_MUTED
-                            }),
-                        );
-                        ui.add_space(14.0);
-                    }
-                    let psi = monitor_core::psi::PsiSnapshot {
-                        cpu: self.psi_cpu_some10.map(|v| monitor_core::psi::PsiResource {
-                            some: monitor_core::psi::PsiLine {
-                                avg10: v,
-                                ..Default::default()
-                            },
-                            full: None,
-                        }),
-                        memory: self.psi_mem_some10.map(|v| monitor_core::psi::PsiResource {
-                            some: monitor_core::psi::PsiLine {
-                                avg10: v,
-                                ..Default::default()
-                            },
-                            full: None,
-                        }),
-                        io: self.psi_io_some10.map(|v| monitor_core::psi::PsiResource {
-                            some: monitor_core::psi::PsiLine {
-                                avg10: v,
-                                ..Default::default()
-                            },
-                            full: None,
-                        }),
-                    };
-                    if let Some((domain, v)) = resources::psi_bottleneck(&psi) {
-                        ui.label(
-                            RichText::new(format!("瓶颈：{domain}（some {v:.1}%）"))
-                                .size(12.0)
-                                .color(theme::WARNING),
-                        );
-                    }
-                });
-            });
-        ui.add_space(8.0);
-
-        // ---- 段 2：归因表（进程 / 分组 / 容器）----
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.res_tab, resources::AttrTab::Process, "进程");
-            ui.selectable_value(&mut self.res_tab, resources::AttrTab::Group, "分组");
-            ui.selectable_value(&mut self.res_tab, resources::AttrTab::Container, "容器");
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(match self.res_tab {
-                    resources::AttrTab::Process => "按 CPU 降序",
-                    resources::AttrTab::Group => "分组限额与节流",
-                    resources::AttrTab::Container => "容器 / Pod 资源",
-                })
-                .size(11.5)
-                .color(theme::TEXT_MUTED),
-            );
-        });
-        match self.res_tab {
-            resources::AttrTab::Process => {
-                let idx =
-                    resources::sort_processes(&self.usage.procs, resources::SortKey::Cpu, true);
-                let rows: Vec<String> = idx
-                    .iter()
-                    .take(200)
-                    .map(|&i| {
-                        let p = &self.usage.procs[i];
-                        format!(
-                            "{:<8} {:<16} {:>6.1}% {:>7.1}% {:>8} MB",
-                            p.pid,
-                            truncate_chars(&p.comm, 16),
-                            p.cpu_percent,
-                            p.mem_percent,
-                            p.rss_kb / 1024
-                        )
-                    })
-                    .collect();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for r in rows {
-                        ui.monospace(r);
-                    }
-                });
-            }
-            resources::AttrTab::Group => {
-                let rows = resources::group_rows(&self.groups);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.monospace("分组            限额      进程数  权重  节流");
-                    for (name, max, procs, weight, ratio) in rows {
-                        ui.monospace(format!(
-                            "{:<16} {:<9} {:>6} {:>5}  {}",
-                            truncate_chars(&name, 16),
-                            max.map(|m| format!("{m}%"))
-                                .unwrap_or_else(|| "-".into()),
-                            procs,
-                            weight,
-                            ratio
-                                .map(|r| format!("{:.1}%", r * 100.0))
-                                .unwrap_or_else(|| "-".into()),
-                        ));
-                    }
-                });
-            }
-            resources::AttrTab::Container => {
-                if self.containers.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "未发现容器 cgroup（需 cgroup v2；容器内看不到宿主其它容器）",
-                        )
-                        .size(12.0)
-                        .color(theme::TEXT_MUTED),
-                    );
-                } else {
-                    let total_mem_kb = self.usage.mem.map(|m| m.total_kb).unwrap_or(0);
-                    let shares = resources::container_shares(
-                        &self.containers,
-                        &self.containers_prev_cpu,
-                        self.containers_interval_secs(),
-                        self.usage.core_percent.len(),
-                        total_mem_kb,
-                    );
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.monospace("资源 ID                 运行时     Pod UID                          CPU%    内存%");
-                        for s in shares.iter().take(200) {
-                            let cpu = match s.cpu_pct {
-                                Some(v) => format!("{v:>5.1}"),
-                                None => "  n/a".to_string(),
-                            };
-                            ui.monospace(format!(
-                                "{:<24} {:<10} {:<32} {} {:>5.1}",
-                                truncate_chars(&s.resource_id, 24),
-                                s.runtime,
-                                truncate_chars(s.pod_uid.as_deref().unwrap_or("-"), 32),
-                                cpu,
-                                s.mem_pct
-                            ));
-                        }
-                    });
-                }
-            }
-        }
-        ui.add_space(8.0);
-
-        // ---- 段 3：深度信号面板（BPF 探针窗口）----
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("深度信号").size(12.5).color(theme::TEXT_SEC));
-            for (domain, kinds) in resources::kind_domains() {
-                ui.label(RichText::new(domain).size(11.5).color(theme::TEXT_MUTED));
-                for k in kinds {
-                    let selected = self.res_probe_kind.as_deref() == Some(k);
-                    if ui.selectable_label(selected, k).clicked() {
-                        self.res_probe_kind = Some(k.to_string());
-                    }
-                }
-                ui.add_space(8.0);
-            }
-            ui.add_space(6.0);
-            for secs in [1u32, 3, 5, 10] {
-                ui.selectable_value(&mut self.res_probe_secs, secs, format!("{secs}s"));
-            }
-            let can_run = self.res_probe_kind.is_some() && !self.res_probe_running;
-            if ui
-                .add_enabled(
-                    can_run,
-                    egui::Button::new(RichText::new("采集窗口").size(12.0)),
-                )
-                .clicked()
-                && let Some(kind) = self.res_probe_kind.clone()
-            {
-                self.res_probe_running = true;
-                let secs = self.res_probe_secs;
-                self.spawn_job(move || {
-                    let r = monitor_linux::ebpfprog::run_probe(&kind, secs)
-                        .map(|o| o.to_json())
-                        .map_err(|e| e.reason());
-                    UiJobOutcome::ProbeWindow(kind, r)
-                });
-            }
-        });
-        if self.res_probe_running {
-            ui.label(
-                RichText::new("采集中…（窗口内挂载 tracepoint，UI 不阻塞）")
-                    .size(11.5)
-                    .color(theme::TEXT_MUTED),
-            );
-        }
-        if let Some(res) = &self.res_probe_result {
-            let state = res.get("state").and_then(|v| v.as_str()).unwrap_or("unknown");
-            match state {
-                "ok" => {
-                    if let Some(h) = res.get("histogram") {
-                        let buckets: Vec<(u64, u64)> = h
-                            .get("buckets")
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|b| {
-                                        let le = b.get("le")?.as_u64()?;
-                                        let c = b.get("count")?.as_u64()?;
-                                        Some((le, c))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        for (le, count, pct) in
-                            resources::histogram_bars(&buckets, 40).iter().rev().take(16)
-                        {
-                            let filled = (pct * 40.0).round() as usize;
-                            ui.monospace(format!(
-                                "{:>12} ns  {:>8}  {:<40} {:.1}%",
-                                le,
-                                count,
-                                "█".repeat(filled.min(40)),
-                                pct * 100.0
-                            ));
-                        }
-                    }
-                    if let Some(c) = res.get("counts") {
-                        ui.label(
-                            RichText::new(format!(
-                                "计数：{}（观测 {}，采样 {}）",
-                                c.get("count").and_then(|v| v.as_u64()).unwrap_or(0),
-                                c.get("observed").and_then(|v| v.as_u64()).unwrap_or(0),
-                                c.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(1),
-                            ))
-                            .size(12.0),
-                        );
-                        if let Some(top) = c.get("top").and_then(|v| v.as_array()) {
-                            for t in top.iter().take(10) {
-                                let k = t.get("key").and_then(|v| v.as_str()).unwrap_or("-");
-                                let n = t.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
-                                ui.monospace(format!("{k:<32} {n}"));
-                            }
-                        }
-                    }
-                    if let Some(p) = res.get("p99_ns").and_then(|v| v.as_u64()) {
-                        ui.label(
-                            RichText::new(format!("p99 ≈ {p} ns"))
-                                .size(12.0)
-                                .color(theme::TEXT_SEC),
-                        );
-                    }
-                }
-                _ => {
-                    let reason = res.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-                    ui.label(
-                        RichText::new(format!("不可用：{reason}"))
-                            .size(12.0)
-                            .color(theme::WARNING),
-                    );
-                    ui.label(
-                        RichText::new(resources::unsupported_hint(reason))
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
-                    );
-                }
-            }
-        }
-        ui.add_space(8.0);
-
-        // ---- 段 4：容器资源占比 ----
-        let total_mem_kb = self.usage.mem.map(|m| m.total_kb).unwrap_or(0);
-        let shares = resources::container_shares(
-            &self.containers,
-            &self.containers_prev_cpu,
-            self.containers_interval_secs(),
-            self.usage.core_percent.len(),
-            total_mem_kb,
-        );
-        if !shares.is_empty() {
-            ui.label(RichText::new("容器内存占比").size(12.5).color(theme::TEXT_SEC));
-            for s in shares.iter().take(8) {
-                let filled = ((s.mem_pct / 100.0) * 40.0).round() as usize;
-                ui.monospace(format!(
-                    "{:<24} {:<40} {:>5.1}%",
-                    truncate_chars(&s.resource_id, 24),
-                    "█".repeat(filled.min(40)),
-                    s.mem_pct
-                ));
-            }
-        }
-    }
+    psi_cpu_some10: Option<f32>,
+    psi_mem_some10: Option<f32>,
+    psi_io_some10: Option<f32>,
 
     /// 资源页归因表当前 Tab。
-    res_tab: resources::AttrTab,
+    res_tab: crate::resources::AttrTab,
     /// 资源页探针窗口：选中的 kind / 窗口秒数 / 最近结果。
     res_probe_kind: Option<String>,
     res_probe_secs: u32,
@@ -752,6 +443,316 @@ pub struct CpuManagerApp {
 }
 
 impl CpuManagerApp {
+
+    /// 两次容器采样的间隔秒数（无上次采样 ⇒ 0）。
+    fn containers_interval_secs(&self) -> f64 {
+        self.containers_prev_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    /// 资源管理器页：压力总览 / 归因表 / 深度信号面板 / 容器占比。
+    fn resources_view(&mut self, ui: &mut egui::Ui) {
+        // ---- 段 1：压力总览条（PSI + 瓶颈）----
+        egui::Frame::NONE
+            .fill(theme::tint(theme::TEXT_SEC, 0.08))
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (label, v) in [
+                        ("CPU", self.psi_cpu_some10),
+                        ("内存", self.psi_mem_some10),
+                        ("IO", self.psi_io_some10),
+                    ] {
+                        ui.label(RichText::new(label).size(12.0).color(theme::TEXT_SEC));
+                        ui.label(
+                            RichText::new(match v {
+                                Some(x) => format!("{x:.1}%"),
+                                None => "n/a".to_string(),
+                            })
+                            .size(12.0)
+                            .color(if v.unwrap_or(0.0) > 20.0 {
+                                theme::WARNING
+                            } else {
+                                theme::TEXT_MUTED
+                            }),
+                        );
+                        ui.add_space(14.0);
+                    }
+                    let psi = monitor_core::psi::PsiSnapshot {
+                        cpu: self.psi_cpu_some10.map(|v| monitor_core::psi::PsiResource {
+                            some: monitor_core::psi::PsiLine {
+                                avg10: v,
+                                ..Default::default()
+                            },
+                            full: None,
+                        }),
+                        memory: self.psi_mem_some10.map(|v| monitor_core::psi::PsiResource {
+                            some: monitor_core::psi::PsiLine {
+                                avg10: v,
+                                ..Default::default()
+                            },
+                            full: None,
+                        }),
+                        io: self.psi_io_some10.map(|v| monitor_core::psi::PsiResource {
+                            some: monitor_core::psi::PsiLine {
+                                avg10: v,
+                                ..Default::default()
+                            },
+                            full: None,
+                        }),
+                    };
+                    if let Some((domain, v)) = crate::resources::psi_bottleneck(&psi) {
+                        ui.label(
+                            RichText::new(format!("瓶颈：{domain}（some {v:.1}%）"))
+                                .size(12.0)
+                                .color(theme::WARNING),
+                        );
+                    }
+                });
+            });
+        ui.add_space(8.0);
+
+        // ---- 段 2：归因表（进程 / 分组 / 容器）----
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.res_tab, crate::resources::AttrTab::Process, "进程");
+            ui.selectable_value(&mut self.res_tab, crate::resources::AttrTab::Group, "分组");
+            ui.selectable_value(&mut self.res_tab, crate::resources::AttrTab::Container, "容器");
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new(match self.res_tab {
+                    crate::resources::AttrTab::Process => "按 CPU 降序",
+                    crate::resources::AttrTab::Group => "分组限额与节流",
+                    crate::resources::AttrTab::Container => "容器 / Pod 资源",
+                })
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+            );
+        });
+        match self.res_tab {
+            crate::resources::AttrTab::Process => {
+                let idx =
+                    crate::resources::sort_processes(&self.usage.procs, crate::resources::SortKey::Cpu, true);
+                let rows: Vec<String> = idx
+                    .iter()
+                    .take(200)
+                    .map(|&i| {
+                        let p = &self.usage.procs[i];
+                        format!(
+                            "{:<8} {:<16} {:>6.1}% {:>7.1}% {:>8} MB",
+                            p.pid,
+                            truncate_chars(&p.comm, 16),
+                            p.cpu_percent,
+                            p.mem_percent,
+                            p.rss_kb / 1024
+                        )
+                    })
+                    .collect();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for r in rows {
+                        ui.monospace(r);
+                    }
+                });
+            }
+            crate::resources::AttrTab::Group => {
+                let rows = crate::resources::group_rows(&self.groups);
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.monospace("分组            限额      进程数  权重  节流");
+                    for (name, max, procs, weight, ratio) in rows {
+                        ui.monospace(format!(
+                            "{:<16} {:<9} {:>6} {:>5}  {}",
+                            truncate_chars(&name, 16),
+                            max.map(|m| format!("{m}%"))
+                                .unwrap_or_else(|| "-".into()),
+                            procs,
+                            weight,
+                            ratio
+                                .map(|r| format!("{:.1}%", r * 100.0))
+                                .unwrap_or_else(|| "-".into()),
+                        ));
+                    }
+                });
+            }
+            crate::resources::AttrTab::Container => {
+                if self.containers.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "未发现容器 cgroup（需 cgroup v2；容器内看不到宿主其它容器）",
+                        )
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                    );
+                } else {
+                    let total_mem_kb = self.usage.mem.map(|m| m.total_kb).unwrap_or(0);
+                    let shares = crate::resources::container_shares(
+                        &self.containers,
+                        &self.containers_prev_cpu,
+                        self.containers_interval_secs(),
+                        self.usage.core_percent.len(),
+                        total_mem_kb,
+                    );
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.monospace("资源 ID                 运行时     Pod UID                          CPU%    内存%");
+                        for s in shares.iter().take(200) {
+                            let cpu = match s.cpu_pct {
+                                Some(v) => format!("{v:>5.1}"),
+                                None => "  n/a".to_string(),
+                            };
+                            ui.monospace(format!(
+                                "{:<24} {:<10} {:<32} {} {:>5.1}",
+                                truncate_chars(&s.resource_id, 24),
+                                s.runtime,
+                                truncate_chars(s.pod_uid.as_deref().unwrap_or("-"), 32),
+                                cpu,
+                                s.mem_pct
+                            ));
+                        }
+                    });
+                }
+            }
+        }
+        ui.add_space(8.0);
+
+        // ---- 段 3：深度信号面板（BPF 探针窗口）----
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("深度信号").size(12.5).color(theme::TEXT_SEC));
+            for (domain, kinds) in crate::resources::kind_domains() {
+                ui.label(RichText::new(domain).size(11.5).color(theme::TEXT_MUTED));
+                for k in kinds {
+                    let selected = self.res_probe_kind.as_deref() == Some(k);
+                    if ui.selectable_label(selected, k).clicked() {
+                        self.res_probe_kind = Some(k.to_string());
+                    }
+                }
+                ui.add_space(8.0);
+            }
+            ui.add_space(6.0);
+            for secs in [1u32, 3, 5, 10] {
+                ui.selectable_value(&mut self.res_probe_secs, secs, format!("{secs}s"));
+            }
+            let can_run = self.res_probe_kind.is_some() && !self.res_probe_running;
+            if ui
+                .add_enabled(
+                    can_run,
+                    egui::Button::new(RichText::new("采集窗口").size(12.0)),
+                )
+                .clicked()
+                && let Some(kind) = self.res_probe_kind.clone()
+            {
+                self.res_probe_running = true;
+                let secs = self.res_probe_secs;
+                self.spawn_job(move || {
+                    let r = monitor_linux::ebpfprog::run_probe(&kind, secs)
+                        .map(|o| o.to_json())
+                        .map_err(|e| e.reason());
+                    UiJobOutcome::ProbeWindow(kind, r)
+                });
+            }
+        });
+        if self.res_probe_running {
+            ui.label(
+                RichText::new("采集中…（窗口内挂载 tracepoint，UI 不阻塞）")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+        }
+        if let Some(res) = &self.res_probe_result {
+            let state = res.get("state").and_then(|v| v.as_str()).unwrap_or("unknown");
+            match state {
+                "ok" => {
+                    if let Some(h) = res.get("histogram") {
+                        let buckets: Vec<(u64, u64)> = h
+                            .get("buckets")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|b| {
+                                        let le = b.get("le")?.as_u64()?;
+                                        let c = b.get("count")?.as_u64()?;
+                                        Some((le, c))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for (le, count, pct) in
+                            crate::resources::histogram_bars(&buckets, 40).iter().rev().take(16)
+                        {
+                            let filled = (pct * 40.0).round() as usize;
+                            ui.monospace(format!(
+                                "{:>12} ns  {:>8}  {:<40} {:.1}%",
+                                le,
+                                count,
+                                "█".repeat(filled.min(40)),
+                                pct * 100.0
+                            ));
+                        }
+                    }
+                    if let Some(c) = res.get("counts") {
+                        ui.label(
+                            RichText::new(format!(
+                                "计数：{}（观测 {}，采样 {}）",
+                                c.get("count").and_then(|v| v.as_u64()).unwrap_or(0),
+                                c.get("observed").and_then(|v| v.as_u64()).unwrap_or(0),
+                                c.get("sample_rate").and_then(|v| v.as_u64()).unwrap_or(1),
+                            ))
+                            .size(12.0),
+                        );
+                        if let Some(top) = c.get("top").and_then(|v| v.as_array()) {
+                            for t in top.iter().take(10) {
+                                let k = t.get("key").and_then(|v| v.as_str()).unwrap_or("-");
+                                let n = t.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+                                ui.monospace(format!("{k:<32} {n}"));
+                            }
+                        }
+                    }
+                    if let Some(p) = res.get("p99_ns").and_then(|v| v.as_u64()) {
+                        ui.label(
+                            RichText::new(format!("p99 ≈ {p} ns"))
+                                .size(12.0)
+                                .color(theme::TEXT_SEC),
+                        );
+                    }
+                }
+                _ => {
+                    let reason = res.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                    ui.label(
+                        RichText::new(format!("不可用：{reason}"))
+                            .size(12.0)
+                            .color(theme::WARNING),
+                    );
+                    ui.label(
+                        RichText::new(crate::resources::unsupported_hint(reason))
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            }
+        }
+        ui.add_space(8.0);
+
+        // ---- 段 4：容器资源占比 ----
+        let total_mem_kb = self.usage.mem.map(|m| m.total_kb).unwrap_or(0);
+        let shares = crate::resources::container_shares(
+            &self.containers,
+            &self.containers_prev_cpu,
+            self.containers_interval_secs(),
+            self.usage.core_percent.len(),
+            total_mem_kb,
+        );
+        if !shares.is_empty() {
+            ui.label(RichText::new("容器内存占比").size(12.5).color(theme::TEXT_SEC));
+            for s in shares.iter().take(8) {
+                let filled = ((s.mem_pct / 100.0) * 40.0).round() as usize;
+                ui.monospace(format!(
+                    "{:<24} {:<40} {:>5.1}%",
+                    truncate_chars(&s.resource_id, 24),
+                    "█".repeat(filled.min(40)),
+                    s.mem_pct
+                ));
+            }
+        }
+    }
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         setup_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx);
@@ -820,7 +821,7 @@ impl CpuManagerApp {
             psi_cpu_some10: None,
             psi_mem_some10: None,
             psi_io_some10: None,
-            res_tab: resources::AttrTab::Process,
+            res_tab: crate::resources::AttrTab::Process,
             res_probe_kind: None,
             res_probe_secs: 3,
             res_probe_running: false,

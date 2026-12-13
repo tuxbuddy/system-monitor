@@ -148,7 +148,7 @@ artifact_ref，x-histogram-batch）：
 
 | 期 | 内容 |
 | --- | --- |
-| P1 骨架 | 探针框架泛化（runqlat 迁入）+ 资源页四段（归因/总览用现有采集即可用）+ 3 个代表 kind（延迟 `blockio.latency` 含 rq 字段降级、计数 `blockio.error`、`memory.oom`）+ 视图模型单测 + 契约段 |
+| P1 骨架 | 探针框架泛化（runqlat 迁入）+ 资源页四段（归因/总览用现有采集即可用）+ 3 个代表 kind（延迟 `blockio.latency` 含 rq 字段降级、计数 `blockio.error`、`memory.oom`）+ 视图模型单测 + 契约段 || P1 骨架 | 探针框架泛化（runqlat 迁入）+ 资源页四段（归因/总览用现有采集即可用）+ 3 个代表 kind（延迟 `blockio.latency` 含 rq 字段降级、计数 `blockio.error`、`memory.oom`）+ 视图模型单测 + 契约段 | ✅ 已交付
 | P2 调度+内存域 | wakeup_latency、vfs×4、direct_reclaim、major_fault（含 pgmajfault 对账）+ 对应用例 |
 | P3 网络+中断域 | tcp_retrans、skb_drop、migrations、irq×2 + 黄金向量全量 + CI privileged job 全量 |
 
@@ -170,3 +170,40 @@ artifact_ref，x-histogram-batch）：
 - [ ] 资源页四段可用，视图模型单测 + 契约 e2e 段 + 真机目检清单全过；
 - [ ] privileged eBPF CI job 上线并在 PR 上自动跑；
 - [ ] 三处同步（35 工具）与黄金向量双侧一致全绿。
+
+
+## 10. P1 取证记录（2026-12-13）
+
+### 10.1 交付范围
+
+| 项 | 状态 |
+| --- | --- |
+| 探针框架（kind 注册表 + 动态字段偏移 + 多探针构建） | ✅ `crates/monitor-linux/src/ebpfprog/registry.rs` + `bpf/probes/*.c` + `build.rs` |
+| P1 三个 kind | ✅ `sched.runqlat`（延迟类，既有）、`blockio.latency`（延迟类，rq 指针配对）、`blockio.error` / `memory.oom`（计数类，top-N） |
+| 对外面 | ✅ CLI `ebpf-probe --kind`、MCP `ebpf_probe`（L2，工具数 34→35，三处同步） |
+| 资源页 | ✅ GUI `View::Resources`（压力总览 / 归因表三 Tab / 深度信号面板 / 容器占比），模型抽 `resources.rs` 可单测 |
+| 测试 | ✅ 契约 e2e 新增 11 项探针家族断言；`scripts/verify-ebpf-kernel.sh` + CI job `ebpf-kernel`（特权容器） |
+
+### 10.2 本机验证证据（rust:1.97-bookworm 容器，内核 7.0.14-linuxkit）
+
+- feature-off：`cargo test --workspace --no-default-features` → **15 个测试套件全绿**；
+- feature-on：构建 + 测试 + clippy（两档）**全绿**，clippy 零告警；
+- 契约 e2e：**命名空间视图 / 宿主 cgroup 视图两档全过**（含探针家族 11 项新断言）；
+- **真机校验脚本 6/6 PASS**：
+  - `sched.runqlat` 产出 ok 且窗口内有事件（真实 sched_switch 事件）；
+  - `blockio.latency` → **本机内核 `block_rq_issue` 无 `rq` 字段 ⇒ unsupported + 原因**（fail-closed 预期行为；rq 正向路径需带该字段的内核，见 §8 手工清单）；
+  - `blockio.error` / `memory.oom` 产出 ok（计数 0 = 无坏盘 / 无 OOM，事件形状正确）。
+
+### 10.3 执行期抓出并修掉的问题（真实内核/编译期暴露）
+
+1. **requires 判定缺陷**：配对键分散在两个事件（runqlat 的 `pid` 在 wakeup、`next_pid` 在 switch）⇒ 原按首事件判定会**误降级** runqlat；改为按**所有 attach 事件字段并集**判定（真机验证抓出）。
+2. **tracepoint 偏移不可硬编码**：实测 `block_rq_issue` 无 rq、`dev` 是 u32@8、`error`@28、`comm` 为 `__data_loc`、`oom_mark_init` 改名 `mark_victim` ⇒ 全部改为运行时解析 tracefs `format` + `offsets` map 下发 + `bpf_probe_read_kernel`。
+3. **事件包长度守卫**：计数类读 comm 需要 32B，原守卫 16B 会越界切片 → 改 32。
+4. **直方图画图口径**：累计直方图直接画条会让末桶恒 100% → 改按相邻差值画增量。
+5. **容器 CPU 占比**：`cpu_usage_usec` 是累计值，单次采样无法给百分比 ⇒ 两次采样差值；首次无上次采样显式 `None`（页面显示 n/a，不猜数）。
+
+### 10.4 尚未覆盖（P2/P3 或 v1 边界）
+
+vfs×4、direct_reclaim、major_fault、tcp_retrans、skb_drop、migrations、irq×2；perfbuf 降级与 32 位；
+真实坏盘注入（blockio.error > 0）；带 rq 字段内核上的 blockio.latency 正向路径；
+On-CPU/Off-CPU（manage-agent#16）；远程主机探针窗口。
