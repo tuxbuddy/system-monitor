@@ -951,7 +951,11 @@ mod tests {
         // 本用例是 helper 测试里唯一触碰 SM_PROBE_LEASE 的，先清残留。
         unsafe { std::env::remove_var("SM_PROBE_LEASE") };
         let out = lease_reply();
-        assert!(out.starts_with("OK\t{\"state\":\"free\""), "无租约应 free：{out}");
+        // serde_json 默认按键排序（path 在 state 前），断言不依赖键序
+        assert!(
+            out.starts_with("OK\t{") && out.contains("\"state\":\"free\""),
+            "无租约应 free：{out}"
+        );
 
         let p = std::env::temp_dir().join(format!("sm-helper-lease-{}.json", std::process::id()));
         std::fs::write(
