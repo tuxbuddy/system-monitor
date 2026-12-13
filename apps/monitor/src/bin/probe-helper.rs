@@ -25,6 +25,10 @@ use std::time::{Duration, Instant};
 #[path = "../../../../crates/monitor-linux/src/probe.rs"]
 mod probe;
 
+#[allow(dead_code)]
+#[path = "../../../../crates/monitor-linux/src/probelease.rs"]
+mod probelease;
+
 const SOCKET_DEFAULT: &str = "/run/system-monitor-probe/probe.sock";
 const MAX_RECENT: usize = 200;
 const REPLY_RECENT: usize = 5;
@@ -695,6 +699,7 @@ fn handle_command(cmd: &str, state: &Arc<Mutex<State>>, trace: &Trace) -> String
                 Err(e) => format!("ERR\t{}\n", esc(&e)),
             }
         }
+        Some("lease") => lease_reply(),
         Some("attach") => match parse_attach(cmd).and_then(|opts| {
             let mut st = state.lock().map_err(|_| "状态锁失败".to_string())?;
             st.attach(trace, opts)
@@ -703,6 +708,17 @@ fn handle_command(cmd: &str, state: &Arc<Mutex<State>>, trace: &Trace) -> String
             Err(e) => format!("ERR\t{}\n", esc(&e)),
         },
         _ => "ERR\tunknown command\n".to_string(),
+    }
+}
+
+/// 租约查询（#55）：在本机（helper 所在节点）读租约并回状态块 JSON。
+/// 与 system-monitor 读取端同一状态机（含 pid 存活判定发生在本节点），
+/// 单行回复（serde_json 紧凑序列化）以匹配行协议。
+fn lease_reply() -> String {
+    let st = probelease::read();
+    match serde_json::to_string(&st.to_json()) {
+        Ok(text) => format!("OK\t{text}\n"),
+        Err(_) => "ERR\tlease serialize\n".to_string(),
     }
 }
 
@@ -927,6 +943,36 @@ mod tests {
         assert!(!valid_target("/tmp/no such file"));
         assert!(valid_fetchargs("arg0=%x0 arg1=+0(%x1):string"));
         assert!(!valid_fetchargs("bad\nnewline"));
+    }
+
+    /// #55：helper `lease` 命令返回状态块（本机读、本机判 pid 存活）。
+    #[test]
+    fn lease_reply_returns_state_block() {
+        // 本用例是 helper 测试里唯一触碰 SM_PROBE_LEASE 的，先清残留。
+        unsafe { std::env::remove_var("SM_PROBE_LEASE") };
+        let out = lease_reply();
+        // serde_json 默认按键排序（path 在 state 前），断言不依赖键序
+        assert!(
+            out.starts_with("OK\t{") && out.contains("\"state\":\"free\""),
+            "无租约应 free：{out}"
+        );
+
+        let p = std::env::temp_dir().join(format!("sm-helper-lease-{}.json", std::process::id()));
+        std::fs::write(
+            &p,
+            format!(
+                r#"{{"owner":"manage-agent/ebpf-sensor","pid":{},"expires_at":"2999-01-01T00:00:00Z"}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        unsafe { std::env::set_var("SM_PROBE_LEASE", &p) };
+        let out = lease_reply();
+        assert!(out.starts_with("OK\t"), "{out}");
+        assert!(out.contains("\"state\":\"held\""), "{out}");
+        assert!(out.contains("manage-agent/ebpf-sensor"), "{out}");
+        unsafe { std::env::remove_var("SM_PROBE_LEASE") };
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

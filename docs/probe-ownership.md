@@ -40,8 +40,12 @@ tracefs probe-helper）时的口径。**这是两侧的约定，不是单方面�
     `ebpf_doctor` payload 返回 `probe_lease` 状态块（不进 evidence，
     保持 `capability.ebpf.*` 口径）；
   - 路径 `/run/system-monitor-probe/probe.lease`，可用 `SM_PROBE_LEASE` 覆盖
-    （单测与容器 e2e）；**远端主机的租约文件尚未读取**，成功载荷如实标注
-    `probe_lease: not_checked`。
+    （单测与容器 e2e）；
+  - **远端同样判租约**（issue #55）：helper 新增 `lease` 命令，在目标机上读它
+    自己的租约文件并回状态块（pid 存活判定也发生在目标机），`probe_attach` 远端
+    路径先查再挂，与本机共用同一 `classify` / `conflict`，不写第二套口径；
+    只有查询失败（如旧版 helper 无此命令）才如实标
+    `probe_lease: {state: "not_checked", reason}` 并继续挂载。
 - ⚠️ **写入端**（租约服务：原子创建 / 续约 / 释放）仍归宿主侧
   （manage-agent#6 / #9 / #20）；两侧真实联调待写入端落地后进行。
 

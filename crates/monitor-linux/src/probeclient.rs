@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::probe;
+use crate::probelease::LeaseState;
 
 pub const SOCKET: &str = "/run/system-monitor-probe/probe.sock";
 const TIMEOUT: Duration = Duration::from_millis(1500);
@@ -103,6 +104,25 @@ where
         return Err(reply.lines().next().unwrap_or("").trim_start_matches("ERR\t").to_string());
     }
     probe::parse_elf_reply(&reply)
+}
+
+/// helper `lease` 命令（#55）：查询租约状态块（OK\t<状态块 JSON>，单行）。
+///
+/// 远端 helper 在目标机上读它自己的租约文件（pid 存活同样在目标机判定），
+/// 回到本机后与本机路径共用 `LeaseState::conflict` 判定，不写第二套口径。
+/// 旧版 helper 对未知命令回 ERR ⇒ `Err`，由调用方如实标注 not_checked。
+pub fn lease_via<F>(send: &mut F) -> Result<LeaseState, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let reply = send("lease")?;
+    let line = reply.lines().next().unwrap_or("");
+    let Some(text) = line.strip_prefix("OK\t") else {
+        return Err(line.strip_prefix("ERR\t").unwrap_or(line).to_string());
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("租约状态块解析失败：{e}"))?;
+    LeaseState::from_json(&v)
 }
 
 /// 本地 helper 是否就绪（ping）。
@@ -251,5 +271,39 @@ mod tests {
     fn detects_errors() {
         assert!(first_ok("OK\tattached sm1_1\n").is_ok());
         assert_eq!(first_ok("ERR\t符号名包含非法字符\n").unwrap_err(), "符号名包含非法字符");
+    }
+
+    /// #55：fake transport 覆盖远端租约四态 + 旧 helper + 损坏状态块（不依赖真实 SSH）。
+    #[test]
+    fn lease_via_covers_states_and_old_helper() {
+        let held = r#"{"state":"held","owner":"manage-agent/ebpf-sensor","pid":7,"probes":["vfs_read"],"expires_at":"2999-01-01T00:00:00Z"}"#;
+        let mut send = |cmd: &str| {
+            assert_eq!(cmd, "lease");
+            Ok(format!("OK\t{held}\n"))
+        };
+        let st = lease_via(&mut send).expect("held 状态块应可解析");
+        assert_eq!(st.state_name(), "held");
+        assert!(st.conflict("vfs_read").is_some(), "冲突判定与本机同口径");
+        assert!(st.conflict("other").is_none(), "未冲突符号不误拦");
+
+        let states: [(&str, &str); 4] = [
+            ("free", r#"{"state":"free"}"#),
+            ("expired", r#"{"state":"expired","owner":"ma","expires_at":"2020-01-01T00:00:00Z"}"#),
+            ("stale", r#"{"state":"stale","owner":"ma","pid":7,"expires_at":"2999-01-01T00:00:00Z"}"#),
+            ("invalid", r#"{"state":"invalid","reason":"租约文件不是合法 JSON：x"}"#),
+        ];
+        for (want, block) in states {
+            let mut s = |_cmd: &str| Ok(format!("OK\t{block}\n"));
+            let st = lease_via(&mut s).expect("状态块应可解析");
+            assert_eq!(st.state_name(), want);
+        }
+
+        // 旧版 helper：ERR unknown command ⇒ Err（调用方标 not_checked）
+        let mut old = |_cmd: &str| Ok("ERR\tunknown command\n".to_string());
+        assert!(lease_via(&mut old).is_err());
+
+        // 损坏状态块 ⇒ Err（不猜状态）
+        let mut bad = |_cmd: &str| Ok("OK\t{oops\n".to_string());
+        assert!(lease_via(&mut bad).is_err());
     }
 }
