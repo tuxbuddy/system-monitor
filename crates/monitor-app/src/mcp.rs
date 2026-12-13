@@ -541,6 +541,9 @@ impl Server {
                 v["limits"] = monitor_linux::ebpf::ResourceLimits::from_env().to_json();
                 v["experiments"] = monitor_linux::ebpf::experiments_json();
                 v["event_kinds"] = monitor_linux::ebpf::event_kind_table_json();
+                // 探针租约读取端（issue #50）：只进 payload 不进 evidence，
+                // 保持 capability.ebpf.* 的 kind 口径不漂移。
+                v["probe_lease"] = monitor_linux::probelease::read().to_json();
                 v["evidence"] = evidence_json(&cap.to_evidence(&resource_id_for(None), "system-monitor"));
                 Ok(v)
             }
@@ -1093,6 +1096,18 @@ impl Server {
                 let stack = args.get("stack").and_then(|v| v.as_bool()).unwrap_or(false);
                 let pid = args.get("pid").and_then(|v| v.as_u64()).map(|v| v as u32);
                 let extra = args.get("args").and_then(|v| v.as_str()).unwrap_or("");
+                // 探针租约（issue #50 / manage-agent#20）：本机挂载前先读租约，
+                // 冲突即拒且不触碰既有活动探针；远端主机的租约文件不经本地读取，
+                // 成功载荷如实标注 not_checked。
+                let lease = if host.is_none() {
+                    let st = monitor_linux::probelease::read();
+                    if let Some(reason) = st.conflict(symbol) {
+                        return Err(reason);
+                    }
+                    st.state_name().to_string()
+                } else {
+                    "not_checked".to_string()
+                };
                 let attach = monitor_linux::probeclient::Attach {
                     kind,
                     target: target.as_deref(),
@@ -1114,6 +1129,7 @@ impl Server {
                 Ok(json!({
                     "attached": true, "kind": kind, "symbol": symbol, "stack": stack, "pid": pid,
                     "host": host.as_ref().map(|h| h.as_str()).unwrap_or("local"),
+                    "probe_lease": lease,
                 }))
             }
             "probe_poll" => {
@@ -2378,5 +2394,119 @@ mod evidence_surface_tests {
         assert_eq!(by[0]["resource_id"], "res_local");
         assert_eq!(by[0]["total"], 1);
         assert!(caps["evidence"].as_array().is_some());
+    }
+
+    // ---- 探针租约读取端（issue #50）----
+
+    /// `SM_PROBE_LEASE` 只被本组用例读写：互斥执行，避免环境变量竞争。
+    static LEASE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_lease_path<R>(path: &std::path::Path, f: impl FnOnce() -> R) -> R {
+        let _g = LEASE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("SM_PROBE_LEASE", path) };
+        let out = f();
+        unsafe { std::env::remove_var("SM_PROBE_LEASE") };
+        out
+    }
+
+    fn future_rfc3339() -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        monitor_core::evidence::rfc3339_utc(now + 3600)
+    }
+
+    #[test]
+    fn probe_attach_respects_lease() {
+        let dir = std::env::temp_dir().join(format!("sm-mcp-lease-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("probe.lease");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"owner":"manage-agent/ebpf-sensor","pid":{},"probes":["vfs_read"],"expires_at":"{}"}}"#,
+                std::process::id(),
+                future_rfc3339()
+            ),
+        )
+        .unwrap();
+        with_lease_path(&path, || {
+            let mut s = Server::new();
+            // readonly 会在策略层先拒 L2；本组用例测的是租约层，放到 trusted 放行后观察。
+            s.policy = PolicyMode::Trusted;
+            // 冲突符号：租约拒绝，错误必须带 quality=unsupported 与占用者
+            let r = call(
+                &mut s,
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"probe_attach","arguments":{"kind":"kprobe","symbol":"vfs_read"}}}"#,
+            );
+            assert_eq!(r["result"]["isError"], true);
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("quality=unsupported"), "{text}");
+            assert!(text.contains("manage-agent/ebpf-sensor"), "{text}");
+            assert!(text.contains("probe.lease"), "{text}");
+            // 未冲突符号：租约不误拦，失败应来自 helper 缺失
+            let r2 = call(
+                &mut s,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"probe_attach","arguments":{"kind":"kprobe","symbol":"do_sys_open"}}}"#,
+            );
+            assert_eq!(r2["result"]["isError"], true);
+            let text2 = r2["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                !text2.contains("probe.lease"),
+                "未冲突符号不应被租约拦截：{text2}"
+            );
+            assert!(text2.contains("helper"), "应失败在 helper 环节：{text2}");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ebpf_doctor_reports_probe_lease() {
+        let dir = std::env::temp_dir().join(format!("sm-mcp-lease-doc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 无租约文件 → free
+        with_lease_path(&dir.join("absent.lease"), || {
+            let mut s = Server::new();
+            let v = payload(&call(
+                &mut s,
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ebpf_doctor","arguments":{}}}"#,
+            ));
+            assert_eq!(v["probe_lease"]["state"], "free", "{v}");
+        });
+        // 有效租约 → held + 占用者
+        let path = dir.join("probe.lease");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"owner":"manage-agent/ebpf-sensor","pid":{},"expires_at":"{}"}}"#,
+                std::process::id(),
+                future_rfc3339()
+            ),
+        )
+        .unwrap();
+        with_lease_path(&path, || {
+            let mut s = Server::new();
+            let v = payload(&call(
+                &mut s,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ebpf_doctor","arguments":{}}}"#,
+            ));
+            assert_eq!(v["probe_lease"]["state"], "held", "{v}");
+            assert_eq!(v["probe_lease"]["owner"], "manage-agent/ebpf-sensor");
+            assert!(
+                v["probe_lease"]["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("unsupported"),
+                "{v}"
+            );
+            // evidence 口径不漂移：租约状态只进 payload
+            let evs = v["evidence"].as_array().unwrap();
+            assert!(
+                evs.iter().all(|e| e["kind"].as_str().unwrap_or("").starts_with("capability.ebpf.")),
+                "租约不得混入 evidence 的 capability.ebpf.* 口径"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

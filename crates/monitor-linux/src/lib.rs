@@ -9,4 +9,5 @@ pub mod pi;
 pub mod platform;
 pub mod probe;
 pub mod probeclient;
+pub mod probelease;
 pub mod procstats;

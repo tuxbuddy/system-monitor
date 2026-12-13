@@ -31,7 +31,19 @@ tracefs probe-helper）时的口径。**这是两侧的约定，不是单方面�
   租约文件约定在 `/run/system-monitor-probe/probe.lease`。
 - 本仓读到租约被占用时，明确返回 `quality=unsupported` + `reason`
   （说明被谁占用），**不静默降级、不假装采到了**。
-- ⚠️ 租约协议目前只有本文档口径，本仓**尚未实现**租约客户端（归属：manage-agent#6 / #9）。
+- ✅ **读取端已实现**（issue #50）：`crates/monitor-linux/src/probelease.rs`
+  - 状态机 `free`（无文件）/ `held`（未过期且持有者 pid 存活）/ `expired`（已过期）/
+    `stale`（持有者进程已退出）/ `invalid`（不可解析、缺必填字段或读取失败）；
+  - **fail closed**：`held`（租约未列出探针范围，或目标符号在占用列表内）与
+    `invalid` 一律拦截挂载；`expired` / `stale` 不拦截但如实标注状态，不报成「从未存在」；
+  - `probe_attach`（本机）在触碰既有活动探针**之前**先判租约，冲突即拒；
+    `ebpf_doctor` payload 返回 `probe_lease` 状态块（不进 evidence，
+    保持 `capability.ebpf.*` 口径）；
+  - 路径 `/run/system-monitor-probe/probe.lease`，可用 `SM_PROBE_LEASE` 覆盖
+    （单测与容器 e2e）；**远端主机的租约文件尚未读取**，成功载荷如实标注
+    `probe_lease: not_checked`。
+- ⚠️ **写入端**（租约服务：原子创建 / 续约 / 释放）仍归宿主侧
+  （manage-agent#6 / #9 / #20）；两侧真实联调待写入端落地后进行。
 
 ### 2.3 能力判定口径统一（特性位探测）
 
@@ -105,7 +117,9 @@ tracefs probe-helper）时的口径。**这是两侧的约定，不是单方面�
 
 ## 5. 未验证项（诚实标注）
 
-- 租约互斥：**未实现、未验证**（宿主侧待办）。
+- 租约互斥：读取端已实现（issue #50，Rust 单测 + `verify-evidence-contract.py`
+  租约段容器 e2e 覆盖 free / held 拦截 / 未冲突放行 / expired / invalid fail closed /
+  stale 六种路径）；**与 manage-agent 写入端的联调未做**（写入端未落地，manage-agent#20）。
 - Go 侧真实 ebpf-sensor 尚未落地（manage-agent#1）；当前只有本仓的 Go 参考实现与
   黄金向量作为一致性基线。
 - 多内核矩阵（4.18 / 4.19 / 5.4 / 5.8+）上的**双侧一致性**尚未实测：
