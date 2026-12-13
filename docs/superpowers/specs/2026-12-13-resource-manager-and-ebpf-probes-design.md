@@ -93,8 +93,9 @@ artifact_ref，x-histogram-batch）：
 
 1. **压力总览条**：PSI（cpu/memory/io 的 some/full）+ 负载 + 瓶颈提示
    （哪个资源 some 最高）。数据来自现有 `psi_status` 采集，无新增常驻采样。
-2. **归因表**（三 Tab，点行下钻）：
-   - **进程**：CPU/MEM/IO 排序与筛选，双击进现有进程详情；
+2. **归因表**（三 Tab）：
+   - **进程**：CPU 降序（P1 口径；MEM/IO 排序与筛选、双击下钻详情**沿用监控页**，
+     资源页只做只读归因，不重复实现交互）；
    - **调度分组**：pids、cpu.max、实际用量与节流比（`CgStats`），可跳调度页改限额；
    - **容器**：runtime、container_id、pod_uid、cpu/mem/io 与 limits
      （`ContainerInfo` 字段现成，#56 已验真实 K8s 布局）。
@@ -221,7 +222,21 @@ artifact_ref，x-histogram-batch）：
 > （按键事件未送达窗口），本环境改用点击导航标签达成切页；快捷键路径由代码与
 > 单测覆盖，真机键盘切换待有 WM 的桌面环境复验。
 
-### 10.5 尚未覆盖（P2/P3 或 v1 边界）
+### 10.5 可执行测试清单（尚未在本机覆盖）
+
+以下项**需要真实目标环境**（本机无法覆盖），发布前逐条执行并把输出贴回本单：
+
+| 项 | 目标环境 | 命令 / 步骤 | 判据 |
+| --- | --- | --- | --- |
+| 国产 Linux eBPF 兼容 | 麒麟 / 统信 / 欧拉真机 | `scripts/verify-ebpf-kernel.sh`（特权容器或本机 root） | 全部 PASS；不支持的 kind 走 unsupported + 原因 |
+| 真机 ARM64（树莓派等） | ARM64 Linux 主机 | 同上 + `uname -m` = aarch64 | 同上 |
+| `blockio.latency` **正向路径** | 带 `rq` 字段的内核（≥ 5.x 多数有；6.x 需确认） | `ebpf-probe --kind blockio.latency` | `state=ok` 且直方图有值（**本机 7.0.14 无 rq ⇒ 只验到降级**） |
+| 真实坏盘注入 | `dm-flakey` / `scsi_debug` 造 I/O 错误 | `ebpf-probe --kind blockio.error` | `count > 0` 且 top-N 里有对应 comm |
+| OOM 触发 | cgroup 内存限制 + `stress-ng --vm` | `ebpf-probe --kind memory.oom` | `count > 0`，top-N 命中被 OOM 的任务名 |
+| 中断/软中断对账 | 压测机（`iperf3`/`pktgen`） | `/proc/interrupts`、`/proc/softirqs` 增量对比 | P3 的 irq kind 落地后对账（P1 未实现 irq） |
+| GUI 键盘快捷键 | 带窗口管理器的桌面 | `Ctrl/Cmd+7` 切「资源」页 | 切页成功（Xvfb 无 WM 时按键不送达窗口，未能确证） |
+
+### 10.6 尚未覆盖（P2/P3 或 v1 边界）
 
 vfs×4、direct_reclaim、major_fault、tcp_retrans、skb_drop、migrations、irq×2；perfbuf 降级与 32 位；
 真实坏盘注入（blockio.error > 0）；带 rq 字段内核上的 blockio.latency 正向路径；

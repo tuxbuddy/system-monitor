@@ -550,6 +550,9 @@ impl CpuManagerApp {
                     })
                     .collect();
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.monospace(
+                        "PID      名称                CPU%    内存%      RSS",
+                    );
                     for r in rows {
                         ui.monospace(r);
                     }
