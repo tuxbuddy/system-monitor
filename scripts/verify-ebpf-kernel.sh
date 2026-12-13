@@ -57,6 +57,13 @@ else
   check "blockio 窗口产出" "$([ "${CNT:-0}" -ge 0 ] && echo 1 || echo 0)" "count=$CNT"
 fi
 
+echo "== P2 批次（调度/存储/内存域）=="
+for K in sched.wakeup_latency vfs.read vfs.write vfs.open vfs.fsync memory.direct_reclaim memory.major_fault; do
+  OUT=$(run_kind "$K" 2)
+  STATE=$(echo "$OUT" | state_of)
+  check "$K 产出可解析状态" "$(if [ "$STATE" = "ok" ] || [ "$STATE" = "unsupported" ]; then echo 1; else echo 0; fi)" "$OUT"
+done
+
 echo "== 计数类（无错误/无 OOM 时应为 0，不报错）=="
 for K in blockio.error memory.oom; do
   OUT=$(run_kind "$K" 2)

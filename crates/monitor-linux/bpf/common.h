@@ -44,7 +44,10 @@ static void (*bpf_ringbuf_submit)(void *data, unsigned long flags) =
     (void *)BPF_FUNC_ringbuf_submit;
 
 /* 运行时下发的字段偏移（用户态从 tracefs format 解析后写入）：
- * 0=rq 1=dev 2=error 3=pid 4=sector 5=nr_sector；0 表示该字段不存在。 */
+ * 0=rq 1=dev 2=error 3=pid 4=sector 5=nr_sector 6=common_pid；
+ * 0 表示该字段不存在。
+ * 注意：tracepoint 的「触发者 pid」字段名各事件不同（sched_waking 是 pid，
+ * vmscan 回收事件只有 common_pid）⇒ 分开两个键。 */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 8);

@@ -74,9 +74,11 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
 - 探针（本机 / 远端）：`probe_status`、`probe_search`、`probe_attach`、`probe_poll`、`probe_detach`（均支持 `host`）；
   `ebpf_runqlat`（本机，L2，需 `ebpf` feature 构建）按需运行真实 BPF 的 sched.runqlat 窗口；
   `ebpf_probe`（本机，L2）按 kind 运行任一已实现探针（CLI 同款：`system-monitor ebpf-probe --kind <k>`）；
-  已实现 kind：`sched.runqlat`（延迟类）、`blockio.latency`（延迟类，rq 指针配对）、
-  `blockio.error` / `memory.oom`（计数类，top-N 明细）——kind 清单以
-  `monitor_linux::ebpfprog::registry` 为单一真相，CLI / MCP / 资源页三面同源
+  已实现 kind（11 个）：延迟类 `sched.runqlat`、`sched.wakeup_latency`、
+  `vfs.read/write/open/fsync`、`blockio.latency`（rq 指针配对）、`memory.direct_reclaim`；
+  计数类 `blockio.error`、`memory.oom`（top-N 明细）、`memory.major_fault`
+  （内核无区分 major/minor 的 tracepoint ⇒ 走 `/proc/vmstat` 权威计数增量并标注来源）——
+  kind 清单以 `monitor_linux::ebpfprog::registry` 为单一真相，CLI / MCP / 资源页三面同源
 - 诊断会话：`diag_start`、`diag_add_evidence`、`diag_submit_plan`、`diag_approve`、
   `diag_execute`、`diag_verify`、`diag_status`、`diag_evidence_list`、`diag_abort`
 - 策略：`policy_status`

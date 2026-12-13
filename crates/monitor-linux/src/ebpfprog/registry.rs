@@ -16,6 +16,17 @@ pub enum Carrier {
     Count,
 }
 
+/// 数据来源：真实 BPF 程序 / 内核计数接口。
+///
+/// `Vmstat` 用于 **BPF 无法严格区分** 的语义（如 major fault：内核没有暴露
+/// 区分 major/minor 的 tracepoint，只有 `/proc/vmstat` 的权威计数），
+/// 此时产出走内核计数增量，并在事件里标注来源，不伪装成 BPF 观测。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProbeSource {
+    Bpf,
+    Vmstat,
+}
+
 /// 一个 attach 点（tracepoint 类别 + 事件名）。
 ///
 /// `alt_event`：同类别下的候选事件名（如 oom:oom_mark_init 改名 oom:mark_victim），
@@ -45,9 +56,16 @@ pub enum Precondition {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProbeId {
     Runqlat,
+    SchedWakeupLatency,
+    MemoryDirectReclaim,
+    VfsRead,
+    VfsWrite,
+    VfsOpen,
+    VfsFsync,
     BlockioLatency,
     BlockioError,
     MemoryOom,
+    MemoryMajorFault,
 }
 
 /// 一个 kind 的完整描述。
@@ -61,6 +79,10 @@ pub struct ProbeSpec {
     pub precondition: Option<Precondition>,
     /// 必需字段名（缺任一 ⇒ 该内核不支持此探针 ⇒ unsupported 降级）。
     pub requires: &'static [&'static str],
+    /// 数据来源（默认 BPF；Vmstat 见 `ProbeSource` 说明）。
+    pub source: ProbeSource,
+    /// Vmstat 来源对应的 `/proc/vmstat` 字段名（如 `pgmajfault`）。
+    pub vmstat_field: Option<&'static str>,
 }
 
 /// P1 期间已实现的 kind（后续期按共享表演进追加）。
@@ -84,6 +106,8 @@ pub const SPECS: &[ProbeSpec] = &[ProbeSpec {
     precondition: None,
     // sched_* 偏移跨内核稳定（实测 7.0.14：pid@24 / next_pid@56），无需动态解析
     requires: &["pid", "next_pid"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
 }, ProbeSpec {
     kind: "blockio.latency",
     carrier: Carrier::Latency,
@@ -108,6 +132,148 @@ pub const SPECS: &[ProbeSpec] = &[ProbeSpec {
         field: "rq",
     }),
     requires: &["rq"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "sched.wakeup_latency",
+    carrier: Carrier::Latency,
+    unit: "nanoseconds",
+    id: ProbeId::SchedWakeupLatency,
+    // sched_waking（唤醒发生）→ sched_switch（上核）：与 runqlat 的 wakeup→switch 区分
+    attaches: &[
+        Attach {
+            category: "sched",
+            event: "sched_waking",
+            alt_event: None,
+        },
+        Attach {
+            category: "sched",
+            event: "sched_switch",
+            alt_event: None,
+        },
+    ],
+    precondition: None,
+    requires: &["pid", "next_pid"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "vfs.read",
+    carrier: Carrier::Latency,
+    unit: "microseconds",
+    id: ProbeId::VfsRead,
+    attaches: &[
+        Attach {
+            category: "syscalls",
+            event: "sys_enter_read",
+            alt_event: None,
+        },
+        Attach {
+            category: "syscalls",
+            event: "sys_exit_read",
+            alt_event: None,
+        },
+    ],
+    precondition: None,
+    requires: &["common_pid"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "vfs.write",
+    carrier: Carrier::Latency,
+    unit: "microseconds",
+    id: ProbeId::VfsWrite,
+    attaches: &[
+        Attach {
+            category: "syscalls",
+            event: "sys_enter_write",
+            alt_event: None,
+        },
+        Attach {
+            category: "syscalls",
+            event: "sys_exit_write",
+            alt_event: None,
+        },
+    ],
+    precondition: None,
+    requires: &["common_pid"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "vfs.open",
+    carrier: Carrier::Latency,
+    unit: "microseconds",
+    id: ProbeId::VfsOpen,
+    attaches: &[
+        Attach {
+            category: "syscalls",
+            event: "sys_enter_openat",
+            alt_event: None,
+        },
+        Attach {
+            category: "syscalls",
+            event: "sys_exit_openat",
+            alt_event: None,
+        },
+    ],
+    precondition: None,
+    requires: &["common_pid"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "vfs.fsync",
+    carrier: Carrier::Latency,
+    unit: "microseconds",
+    id: ProbeId::VfsFsync,
+    attaches: &[
+        Attach {
+            category: "syscalls",
+            event: "sys_enter_fsync",
+            alt_event: None,
+        },
+        Attach {
+            category: "syscalls",
+            event: "sys_exit_fsync",
+            alt_event: None,
+        },
+    ],
+    precondition: None,
+    requires: &["common_pid"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "memory.direct_reclaim",
+    carrier: Carrier::Latency,
+    unit: "microseconds",
+    id: ProbeId::MemoryDirectReclaim,
+    attaches: &[
+        Attach {
+            category: "vmscan",
+            event: "mm_vmscan_direct_reclaim_begin",
+            alt_event: None,
+        },
+        Attach {
+            category: "vmscan",
+            event: "mm_vmscan_direct_reclaim_end",
+            alt_event: None,
+        },
+    ],
+    precondition: None,
+    // vmscan 回收事件的触发者字段名是 common_pid（没有名为 pid 的字段）
+    requires: &["common_pid"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "memory.major_fault",
+    carrier: Carrier::Count,
+    unit: "count",
+    id: ProbeId::MemoryMajorFault,
+    attaches: &[],
+    precondition: None,
+    requires: &[],
+    // 内核没有区分 major/minor 的 tracepoint（实测无 exceptions: 事件组）⇒
+    // 走 /proc/vmstat 的权威计数增量，并标注来源，不伪装成 BPF 观测
+    source: ProbeSource::Vmstat,
+    vmstat_field: Some("pgmajfault"),
 }, ProbeSpec {
     kind: "blockio.error",
     carrier: Carrier::Count,
@@ -124,6 +290,8 @@ pub const SPECS: &[ProbeSpec] = &[ProbeSpec {
         field: "error",
     }),
     requires: &["error"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
 }, ProbeSpec {
     kind: "memory.oom",
     carrier: Carrier::Count,
@@ -137,6 +305,8 @@ pub const SPECS: &[ProbeSpec] = &[ProbeSpec {
     }],
     precondition: None,
     requires: &["pid"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
 }];
 
 pub fn specs() -> &'static [ProbeSpec] {
@@ -160,12 +330,32 @@ pub fn elf_bytes(id: ProbeId) -> &'static [u8] {
         ProbeId::BlockioLatency => {
             include_bytes!(concat!(env!("OUT_DIR"), "/probes/blockio_latency.o"))
         }
+        ProbeId::SchedWakeupLatency => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/sched_wakeup_latency.o"))
+        }
+        ProbeId::MemoryDirectReclaim => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/memory_direct_reclaim.o"))
+        }
+        ProbeId::VfsRead => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/vfs_read.o"))
+        }
+        ProbeId::VfsWrite => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/vfs_write.o"))
+        }
+        ProbeId::VfsOpen => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/vfs_open.o"))
+        }
+        ProbeId::VfsFsync => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/vfs_fsync.o"))
+        }
         ProbeId::BlockioError => {
             include_bytes!(concat!(env!("OUT_DIR"), "/probes/blockio_error.o"))
         }
         ProbeId::MemoryOom => {
             include_bytes!(concat!(env!("OUT_DIR"), "/probes/memory_oom.o"))
         }
+        // vmstat 来源不需要 ELF（run_probe 按 source 分流，不会走到这里）
+        ProbeId::MemoryMajorFault => &[]
     }
 }
 
@@ -339,6 +529,8 @@ mod tests {
             }],
             precondition: None,
             requires: &["rq"],
+            source: ProbeSource::Bpf,
+            vmstat_field: None,
         };
         let e = resolve_fields(&dir, &spec).expect_err("缺 rq 必须降级");
         assert!(e.contains("rq"), "{e}");
@@ -417,6 +609,20 @@ mod tests {
     }
 
     #[test]
+    fn p2_kinds_registered() {
+        let w = spec_for("sched.wakeup_latency").expect("应已注册");
+        assert_eq!(w.carrier, Carrier::Latency);
+        assert_eq!(w.unit, "nanoseconds");
+        assert_eq!(w.attaches.len(), 2);
+        assert_eq!(w.attaches[0].event, "sched_waking");
+        let d = spec_for("memory.direct_reclaim").expect("应已注册");
+        assert_eq!(d.carrier, Carrier::Latency);
+        assert_eq!(d.unit, "microseconds");
+        assert_eq!(d.attaches.len(), 2);
+        assert_eq!(d.attaches[0].event, "mm_vmscan_direct_reclaim_begin");
+    }
+
+    #[test]
     fn count_kinds_registered() {
         let e = spec_for("blockio.error").expect("blockio.error 应已注册");
         assert_eq!(e.carrier, Carrier::Count);
@@ -453,6 +659,8 @@ mod tests {
                 field: "rq",
             }),
             requires: &[],
+            source: ProbeSource::Bpf,
+            vmstat_field: None,
         };
         let e = check_precondition_at(&dir, &spec).expect_err("缺 rq 字段必须降级");
         assert!(e.contains("rq"), "{e}");

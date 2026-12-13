@@ -201,6 +201,12 @@ pub fn run_probe(kind: &str, secs: u32) -> Result<ProbeOutcome, RunqlatError> {
         ))
     })?;
     let limits = check_budget(secs)?;
+    // 内核计数接口（BPF 无法严格区分的语义）：**不挂探针** ⇒ 不需要 tracefs 能力位、
+    // 也不参与探针租约互斥；只过预算门禁。
+    if spec.source == registry::ProbeSource::Vmstat {
+        let r = collect_vmstat(spec, secs)?;
+        return Ok(ProbeOutcome::Count(r));
+    }
     check_capability()?;
     if let Some(r) = lease_conflict() {
         return Err(RunqlatError::Unsupported(r));
@@ -221,6 +227,90 @@ pub fn run_probe(kind: &str, secs: u32) -> Result<ProbeOutcome, RunqlatError> {
             Ok(ProbeOutcome::Count(r))
         }
     }
+}
+
+/// 解析 `/proc/vmstat` 的指定字段（单位：计数）。
+pub fn parse_vmstat_field(text: &str, field: &str) -> Option<u64> {
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if it.next() == Some(field) {
+            return it.next().and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
+/// vmstat 来源的采集：窗口前后各读一次，取**增量**（内核权威计数）。
+///
+/// 用于 BPF 无法严格区分的语义（如 major fault：内核没有暴露区分 major/minor
+/// 的 tracepoint，只有 `/proc/vmstat` 的权威计数）——产出标注来源，不伪装成 BPF 观测。
+fn collect_vmstat(
+    spec: &registry::ProbeSpec,
+    secs: u32,
+) -> Result<CountResult, RunqlatError> {
+    let field = spec.vmstat_field.ok_or_else(|| {
+        RunqlatError::Internal(format!("{} 未声明 vmstat 字段", spec.kind))
+    })?;
+    let before = std::fs::read_to_string("/proc/vmstat")
+        .map_err(|e| RunqlatError::Internal(format!("读 /proc/vmstat 失败：{e}")))?;
+    let t0 = parse_vmstat_field(&before, field).ok_or_else(|| {
+        RunqlatError::Unsupported(format!("/proc/vmstat 无字段 {field}（该内核不提供）"))
+    })?;
+    std::thread::sleep(std::time::Duration::from_secs(secs as u64));
+    let after = std::fs::read_to_string("/proc/vmstat")
+        .map_err(|e| RunqlatError::Internal(format!("读 /proc/vmstat 失败：{e}")))?;
+    let t1 = parse_vmstat_field(&after, field).ok_or_else(|| {
+        RunqlatError::Unsupported(format!("/proc/vmstat 无字段 {field}（该内核不提供）"))
+    })?;
+    let delta = t1.saturating_sub(t0);
+
+    let now = monitor_core::evidence::now_rfc3339_utc();
+    let artifact_path = std::env::temp_dir().join(format!(
+        "{}-{}.json",
+        spec.kind.replace('.', "-"),
+        now.replace([':', 'T'], "").trim_end_matches('Z')
+    ));
+    let artifact_ref = artifact_path.display().to_string();
+    let doc = json!({
+        "kind": spec.kind,
+        "unit": spec.unit,
+        "count": delta,
+        "source": "kernel-vmstat",
+        "field": field,
+        "duration_secs": secs,
+        "generated_at": now.clone(),
+    });
+    std::fs::write(
+        &artifact_path,
+        serde_json::to_string_pretty(&doc)
+            .map_err(|e| RunqlatError::Internal(format!("产物序列化失败：{e:?}")))?,
+    )
+    .map_err(|e| RunqlatError::Internal(format!("产物写入失败：{e}")))?;
+
+    let event = json!({
+        "schema": "bpf-event/v1",
+        "kind": spec.kind,
+        "observed_at": now,
+        "value": delta,
+        "unit": spec.unit,
+        "labels": {"duration_secs": secs, "source": "kernel-vmstat", "field": field},
+        "artifact_ref": artifact_ref,
+    });
+    monitor_core::probeschema::validate_event(&event)
+        .map_err(|e| RunqlatError::Internal(format!("产出事件未过 bpf-event/v1 校验：{e:?}")))?;
+
+    Ok(CountResult {
+        kind: spec.kind.to_string(),
+        count: delta,
+        observed: delta,
+        sample_rate: 1,
+        dropped: 0,
+        duration_secs: secs,
+        budget_hit: false,
+        top: Vec::new(),
+        artifact_ref,
+        event,
+    })
 }
 
 /// 既有入口保持不变（#61 交付面）：等价 `run_probe("sched.runqlat", secs)`。
@@ -445,6 +535,29 @@ mod tests {
                 assert!(!e.reason().trim().is_empty(), "unsupported 必须带原因");
             }
         }
+    }
+
+    #[test]
+    fn vmstat_field_parsing() {
+        let text = "nr_free_pages 12345\npgmajfault 84831\npgpgin 15729961\n";
+        assert_eq!(parse_vmstat_field(text, "pgmajfault"), Some(84831));
+        assert_eq!(parse_vmstat_field(text, "nr_free_pages"), Some(12345));
+        assert_eq!(parse_vmstat_field(text, "no_such"), None);
+        // 畸形行不误解析
+        assert_eq!(parse_vmstat_field("pgmajfault notanumber\n", "pgmajfault"), None);
+    }
+
+    #[test]
+    fn major_fault_uses_vmstat_source() {
+        use crate::ebpfprog::registry::Carrier;
+        let s = registry::spec_for("memory.major_fault").expect("应已注册");
+        assert_eq!(s.source, registry::ProbeSource::Vmstat);
+        assert_eq!(s.vmstat_field, Some("pgmajfault"));
+        assert_eq!(s.carrier, Carrier::Count);
+        assert_eq!(s.unit, "count");
+        // vmstat 来源不挂 tracepoint ⇒ 无字段要求
+        assert!(s.attaches.is_empty());
+        assert!(s.requires.is_empty());
     }
 
     #[test]

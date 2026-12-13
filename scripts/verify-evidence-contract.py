@@ -251,7 +251,9 @@ def main():
               is_denied and "policy_denied" in dtxt and "L2" in dtxt, dtxt[:300])
 
         # ---- 探针家族（#61/P1）：kind 枚举 + 未知 kind 拒绝 + 两类产出形状 ----
-        known = ["sched.runqlat", "blockio.latency", "blockio.error", "memory.oom"]
+        known = ["sched.runqlat", "sched.wakeup_latency", "vfs.read", "vfs.write",
+                 "vfs.open", "vfs.fsync", "memory.direct_reclaim", "memory.major_fault",
+                 "blockio.latency", "blockio.error", "memory.oom"]
         for k in known:
             rr = subprocess.run([BIN, "ebpf-probe", "--kind", k, "--secs", "1"],
                                 capture_output=True, text=True, timeout=120)
