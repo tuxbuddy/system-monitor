@@ -1,6 +1,6 @@
 # 系统监视器（system-monitor）
 
-面向 Linux 桌面的资源监控与调度工具，Rust + egui（eframe）原生 GUI，另带终端界面（TUI），单二进制运行，贴近 Raspberry Pi 等 ARM 桌面使用。
+TuxBuddy 三条产品线之一——**专业系统性能诊断工具**（独立使用，无需部署控制面）：面向 Linux 的资源监控、性能诊断与调度工具，Rust + egui（eframe）原生 GUI，另带终端界面（TUI），单二进制运行，贴近 Raspberry Pi 等 ARM 桌面使用。组织定位：AI-Native Linux 系统可观测与故障诊断生态（[TuxBuddy#8](https://github.com/TuxBuddy/TuxBuddy/issues/8)）。
 
 ## 功能
 
