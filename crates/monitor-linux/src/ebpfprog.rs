@@ -163,12 +163,14 @@ pub fn check_capability() -> Result<(), RunqlatError> {
 }
 
 /// 跑一个限时窗口的 sched.runqlat。
+///
+/// 门禁顺序：预算（纯本地、可确定性断言）→ 能力位 → 租约 → 采集。
 pub fn run_runqlat(secs: u32) -> Result<RunqlatResult, RunqlatError> {
+    let limits = check_budget(secs)?;
     check_capability()?;
     if let Some(r) = lease_conflict() {
         return Err(RunqlatError::Unsupported(r));
     }
-    let limits = check_budget(secs)?;
     collect(secs, &limits)
 }
 

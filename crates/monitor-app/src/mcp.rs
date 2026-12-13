@@ -1182,6 +1182,23 @@ impl Server {
                     "host": host.as_ref().map(|h| h.as_str()).unwrap_or("local"),
                 }))
             }
+            "ebpf_runqlat" => {
+                // MCP 面（#61）：与 CLI 同一入口（monitor_linux::ebpfprog）。
+                // unsupported 是合法结论 → Ok + state 字段（不伪造）；内部失败才 Err。
+                // 策略层 L2 已在 call() 裁决（挂载真实 tracepoint，与 probe_attach 同级）。
+                let secs = args
+                    .get("secs")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.min(u64::from(u32::MAX)) as u32)
+                    .unwrap_or(5);
+                match monitor_linux::ebpfprog::run_runqlat(secs) {
+                    Ok(r) => Ok(r.to_json()),
+                    Err(e) if e.is_unsupported() => {
+                        Ok(json!({"state": "unsupported", "reason": e.reason()}))
+                    }
+                    Err(e) => Err(e.reason()),
+                }
+            }
             other => Err(format!("未知工具：{other}")),
         }
     }
@@ -1657,6 +1674,12 @@ fn tools() -> Vec<Value> {
         ),
         tool("probe_poll", "读取探针累计命中与最近调用记录（默认沿用活动探针主机）。", json!({"host": {"type": "string"}}), &[]),
         tool("probe_detach", "卸载当前探针（默认沿用活动探针主机）。", json!({"host": {"type": "string"}}), &[]),
+        tool(
+            "ebpf_runqlat",
+            "按需运行 sched.runqlat eBPF 探针（真实 BPF 加载、限时窗口，需 ebpf feature 构建）。返回 state=ok（bpf-event/v1 事件 + 直方图 + artifact_ref）或 unsupported（能力位/租约/预算不满足 + reason，不伪造读数）。会挂载 sched tracepoint，策略级别 L2（与 probe_attach 同级）。",
+            json!({"secs": {"type": "integer", "minimum": 1, "description": "限时窗口秒数（受 SM_EBPF_MAX_SECS 预算约束），默认 5"}}),
+            &[],
+        ),
     ]
 }
 
@@ -2526,5 +2549,45 @@ mod evidence_surface_tests {
             );
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #61：ebpf_runqlat 的策略面（readonly 拒 L2）与 unsupported 结论面。
+    #[test]
+    fn ebpf_runqlat_policy_and_unsupported_face() {
+        // readonly：挂载真实 tracepoint 属 L2（与 probe_attach 同级）→ 策略拒绝
+        let mut s = Server::new();
+        let r = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ebpf_runqlat","arguments":{"secs":1}}}"#,
+        );
+        assert_eq!(r["result"]["isError"], true);
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        let v: Value = serde_json::from_str(text).expect("拒绝信息应为结构化 JSON");
+        assert_eq!(v["error"], "policy_denied");
+        assert_eq!(v["required_level"], "L2");
+
+        // trusted + 预算压到 1s、请求 2s ⇒ 确定性 unsupported + reason
+        // （预算门禁最先执行，不依赖本环境的能力位/tracefs）
+        let _g = LEASE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("SM_EBPF_MAX_SECS", "1") };
+        let mut s2 = Server::new();
+        s2.policy = PolicyMode::Trusted;
+        let r2 = call(
+            &mut s2,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ebpf_runqlat","arguments":{"secs":2}}}"#,
+        );
+        unsafe { std::env::remove_var("SM_EBPF_MAX_SECS") };
+        assert_eq!(r2["result"]["isError"], false, "unsupported 是合法结论而非错误");
+        let v2 = payload(&r2);
+        assert_eq!(v2["state"], "unsupported", "{v2}");
+        assert!(
+            v2["reason"].as_str().unwrap_or("").contains("SM_EBPF_MAX_SECS"),
+            "{v2}"
+        );
+
+        // 已注册进 tools() 面（catalog / SKILL / README 同步由既有测试把关）
+        let r3 = call(&mut s, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
+        let tools = r3["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "ebpf_runqlat"));
     }
 }

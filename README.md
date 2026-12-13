@@ -11,7 +11,7 @@
 - **网络**：上下行吞吐趋势、连接统计与可过滤的连接列表。
 - **探针**：基于 tracefs 的函数 / syscall kprobe / uprobe 挂载计数；本机与 SSH 远端均可用（远端需安装同一 helper），特权操作由 root helper 经 unix socket 代执行，GUI 本身不提权。
 - **TUI**：`--tui` 终端界面，无桌面也能用；CPU / 每核 / 内存 / Swap / 温度 / 功耗 / GPU / 进程表，`H` 切换本地与 SSH 主机，支持结束进程、信号与暂停恢复。
-- **MCP 服务**：`system-monitor mcp` 以 stdio MCP 暴露 33 个工具（概览、负载、进程与详情、调度、网络、文件系统、PSI、能力探测、探针、容器与 Pod、诊断会话、策略），并提供 3 个诊断工作流 prompt，供 AI 客户端直接调用。
+- **MCP 服务**：`system-monitor mcp` 以 stdio MCP 暴露 34 个工具（概览、负载、进程与详情、调度、网络、文件系统、PSI、能力探测、探针、eBPF runqlat、容器与 Pod、诊断会话、策略），并提供 3 个诊断工作流 prompt，供 AI 客户端直接调用。
 - **远程**：SSH 采集其它主机（远端零安装，需已配置免密登录），支持多主机汇总；监控、性能、网络、调度与结束进程均作用于所选主机。
 - **平台档案**：内置 raspberry-pi / debian / ubuntu / kylin / uos / deepin / openEuler 等档案，可用 `~/.config/system-monitor/platform.conf` 覆盖。
 
@@ -66,7 +66,8 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
   `scheduler_group_action`
 - 网络与磁盘：`network_connections`、`filesystems`
 - 容器与 Pod：`container_list`（本机 cgroup v2 解析：运行时 / 容器 id / Pod UID / 资源占用 / 命名空间隔离）
-- 探针（本机 / 远端）：`probe_status`、`probe_search`、`probe_attach`、`probe_poll`、`probe_detach`（均支持 `host`）
+- 探针（本机 / 远端）：`probe_status`、`probe_search`、`probe_attach`、`probe_poll`、`probe_detach`（均支持 `host`）；
+  `ebpf_runqlat`（本机，L2，需 `ebpf` feature 构建）按需运行真实 BPF 的 sched.runqlat 窗口
 - 诊断会话：`diag_start`、`diag_add_evidence`、`diag_submit_plan`、`diag_approve`、
   `diag_execute`、`diag_verify`、`diag_status`、`diag_evidence_list`、`diag_abort`
 - 策略：`policy_status`

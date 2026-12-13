@@ -114,7 +114,9 @@ fn base_risk(tool: &str) -> RiskLevel {
         "host_use" | "probe_status" | "probe_search" | "probe_poll" | "scheduler_status"
         | "scheduler_groups" | "psi_status" => RiskLevel::L1,
         // L2 可恢复控制
-        "process_nice" | "scheduler_set_limit" | "probe_attach" | "probe_detach" => RiskLevel::L2,
+        // ebpf_runqlat 挂载真实 tracepoint（与 probe_attach 同为探针写面，#61）
+        "process_nice" | "scheduler_set_limit" | "probe_attach" | "probe_detach"
+        | "ebpf_runqlat" => RiskLevel::L2,
         // L3 / 参数敏感
         "process_signal" | "scheduler_group_action" => RiskLevel::L2, // 具体看 risk_of
         // 诊断会话簿记工具(真正的动作执行经 dispatcher 单独裁决)
@@ -171,6 +173,7 @@ pub fn catalog() -> &'static [(&'static str, RiskLevel)] {
         ("scheduler_set_limit", RiskLevel::L2),
         ("probe_attach", RiskLevel::L2),
         ("probe_detach", RiskLevel::L2),
+        ("ebpf_runqlat", RiskLevel::L2),
         // 参数敏感：基础 L2，KILL/tree/delete 由 risk_of 升级为 L3
         ("process_signal", RiskLevel::L2),
         ("scheduler_group_action", RiskLevel::L2),
