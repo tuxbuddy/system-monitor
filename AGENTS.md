@@ -35,6 +35,15 @@ cd interop/bpf-schema-go && go test ./...            # BPF 事件契约跨语言
   需要 clang（build.rs 编译 `bpf/runqlat.c`）；契约 e2e 第 10 段覆盖容器内
   「无能力位 → unsupported」路径，特权环境的正向路径证据见设计记录。
 
+## 发版（里程碑 → tag → Release，#54）
+
+1. **版本真相** = 根 `Cargo.toml` 的 `workspace.package.version`；发版时统一 bump，
+   再 `cargo update --workspace` 同步 Cargo.lock（只动工作区成员版本）；
+2. 里程碑合入 main 后打 `vX.Y.Z` tag 并 push：触发 `build.yml` 的 release job
+   （audit / test / 契约 e2e / mTLS / build 矩阵全绿后产出 tar.gz + sha256 与 Release notes）；
+3. **回读核验**：`gh release view vX.Y.Z` 确认产物齐全、Latest 指向它；
+4. tag 版本号与里程碑一致（commit 标题的 `v0.x` 即该里程碑）。
+
 ## 目录与依赖方向
 
 ```
