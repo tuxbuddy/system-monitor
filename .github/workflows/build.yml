@@ -210,6 +210,36 @@ jobs:
           path: target/criterion/**/estimates.json
           if-no-files-found: ignore
 
+  # 契约端到端门禁（#52）：与本机 scripts/verify-evidence-contract.py 同一脚本同一口径，
+  # 把 #39/#42/#43/#50 的验收断言（证据契约、租约 fail closed、容器观测诚实性）变成 PR 自动红绿。
+  contract-e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 构建（纯 TUI release，与本机验证同为 rust:1.97-bookworm 容器）
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \
+            bash -c 'cargo build --release --workspace --no-default-features'
+      - name: 契约端到端（命名空间视图）
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \
+            python3 scripts/verify-evidence-contract.py target/release/system-monitor
+      - name: 契约端到端（宿主 cgroup 视图，要求看到真实容器）
+        run: |
+          docker run -d --name sm-e2e-anchor alpine:3 sleep infinity
+          docker run --rm --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
+            -v "$PWD:/src" -w /src -e SM_EXPECT_CONTAINERS=1 rust:1.97-bookworm \
+            python3 scripts/verify-evidence-contract.py target/release/system-monitor
+          docker rm -f sm-e2e-anchor
+
+  # 双容器真实 mTLS 门禁（#38/#52）：agent serve + control connect 全链路（含指纹认证与任务回执）
+  mtls-e2e:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 双容器 mTLS 演示
+        run: scripts/verify-mtls-containers.sh
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
