@@ -1,0 +1,170 @@
+# 资源管理器页面 + BPF 探针家族（15 kind）设计
+
+日期：2026-12-13 ｜ 状态：已评审通过（方案 A+1）｜ 前置：#50/#52/#53/#55/#56/#61 已落地
+
+## 0. 背景与决策记录
+
+- **需求**（用户原话拆解）：好好测试；好好设计资源管理器页面；好好设计对应的
+  Linux eBPF/BPF 探针。
+- **已定决策**：
+  1. 页面 = **GUI 新增独立视图** `View::Resources`，与现有「调度」页（限额/节流）并存；
+  2. 探针 = **共享 `bpf-event/v1` 表 15 个 kind 全部在本仓实现**（当前仅
+     `sched.runqlat` 一个）；
+  3. 测试 = 三类全做：真实内核正确性测试方案 + 现有实现的更大测试矩阵 + 页面行为自动化。
+- **方案选择**：探针家族框架（A，非逐 kind 复制 B、非原始事件流 C）+ 四段式资源页（1）。
+
+## 1. 总体架构与改动面
+
+| 层 | 改动 |
+| --- | --- |
+| monitor-linux `bpf/` | `runqlat.c` 迁入 `bpf/probes/<kind>.c`（15 个 C 模块）+ 共享头 `bpf/common.h`（本仓宏与 helper 声明，**仍零系统头文件**，避免 `-target bpf` 交叉包含问题） |
+| monitor-linux `build.rs` | feature 触发时编译 `probes/*.c` 全部产出 `OUT_DIR/<kind>.o`；缺 clang 报可操作错误（已有） |
+| monitor-linux `src/ebpfprog/` | 扩展为探针框架：`registry.rs`（kind 注册表）+ 泛化 loader（按 kind 选 ELF/attach 点/解析器）；**复用已验证的纯逻辑**（门禁、log2 分桶、p99、契约自校验） |
+| monitor-app | 新增 `View::Resources`；视图模型抽到新模块 **`resources.rs`**（纯逻辑、不依赖 egui 渲染、可单测）——`app.rs` 已 5521 行，页面逻辑不再堆入 |
+| apps/monitor CLI | 新增 `ebpf-probe --kind <k> [--secs N]`；`ebpf-runqlat` 保留为 `kind=sched.runqlat` 别名 |
+| MCP | 新增 `ebpf_probe {kind, secs}`（L2）；`ebpf_runqlat` 保留为别名；工具数 34→**35**，三处同步（tools()/catalog()/SKILL+README）照旧 |
+
+**不动**：调度页职责、TUI 单页结构、常驻探针（probe-ownership §2.1 归宿主）、共享 kind 表本身。
+
+## 2. 探针家族框架
+
+### 2.1 统一管道
+
+```
+门禁（预算 → 能力位 → 租约）→ 按注册表挂载（tracepoint/kprobe，有的 kind 两个挂载点）
+→ ringbuf 事件 → 按 kind 解析样本 → 聚合 → bpf-event/v1 自校验 → artifact 落盘
+```
+
+- 门禁顺序沿用 #61 定案（预算最先，可确定性断言）；
+- 所有失败三态：`unsupported`（能力位/租约/预算/权限/字段缺失，必带 reason）|
+  `internal`（加载/挂载失败）| `ok`；**不伪造**不变量贯穿页面与 MCP 同一口径。
+
+### 2.2 kind 注册表
+
+kind → { 单位, 承载类别, C 模块, attach 点集合, 样本解析器 }。未知 kind →
+`unsupported + reason`（CLI/MCP/页面同一入口拒绝）。
+
+### 2.3 15 kind 语义表（按承载分两类）
+
+**延迟类 10 个**——log2 直方图 + p99（沿用 runqlat 口径，value=p99、完整直方图走
+artifact_ref，x-histogram-batch）：
+
+| kind | 挂载点 | 配对键 | 单位 | 备注 |
+| --- | --- | --- | --- | --- |
+| sched.runqlat | sched_wakeup + sched_switch | pid | ns | 已实现（#53），迁入框架 |
+| sched.wakeup_latency | sched_waking + sched_switch | pid | ns | 从 waking 起算（与 runqlat 的 wakeup 起算区分，manage-agent#23 口径） |
+| blockio.latency | block:block_rq_issue + block:block_rq_complete | **request 指针（rq）** | µs | 见 §3 P0-1 |
+| vfs.read / vfs.write | syscalls:sys_enter_{read,write} + sys_exit_* | tid | µs | 只按挂载点/文件系统类型聚合，**不记完整路径**（隐私口径同 manage-agent#21） |
+| vfs.open | sys_enter_openat + sys_exit_openat | tid | µs | 同上 |
+| vfs.fsync | sys_enter_fsync/fdatasync + sys_exit_* | tid | µs | 同上 |
+| memory.direct_reclaim | vmscan:mm_vmscan_direct_reclaim_begin + _end | pid | µs | begin/end 按 pid 配对，防泄漏（同 manage-agent#22 要点） |
+| irq.hardirq | irq:irq_handler_entry + irq_handler_exit | **CPU + irq 号（栈式）** | µs | 见 §3 P0-3 |
+| irq.softirq | irq:softirq_entry + irq_softirq_exit | **CPU + 类型（栈式）** | µs | 同上 |
+
+**计数类 5 个**——value=窗口总计数 + artifact 按 comm/pid/reason 的 **top-N 明细（N=10，可配）**：
+
+| kind | 挂载点 | 单位 | 备注 |
+| --- | --- | --- | --- |
+| memory.oom | oom:oom_mark_init | count | 按 comm top-N |
+| memory.major_fault | 见 §3 P0-2（以对账为准绳） | count | 对账 /proc/vmstat pgmajfault |
+| net.tcp_retrans | kprobe tcp_retransmit_skb（或 tcp tracepoint） | count | 对账 /proc/net/netstat |
+| net.skb_drop | skb:kfree_skb | count | ≥5.17 读 reason 枚举；老内核降级调用点符号化并标注（manage-agent#22 同口径） |
+| sched.migrations | sched:sched_migrate_task | count | 按 comm/pid top-N |
+
+## 3. 三个 P0 语义避坑（manage-agent #46/#47/#48 正踩的坑）
+
+1. **blockio 配对键 = request 指针（rq），绝不用 (dev, sector)**——并发同扇区、
+   拆分合并、部分完成都会错配。**字段级能力探测**：读 tracefs
+   `events/block/block_rq_*/format` 确认 rq 字段存在；老内核无该字段 →
+   `unsupported + reason` 降级，**绝不产出错数据**。
+2. **major_fault 语义**：不把普通用户态缺页等价 major（x86 错误码不足以区分）。
+   实现期以**对账测试为准绳**选配对源（候选：filemap_fault 类路径计数 vs
+   `/proc/vmstat pgmajfault` 增量严格对账）；真机对不上 → 该 kind 降级
+   `unsupported + reason`（语义无法严格对齐时如实报告；同类问题见 manage-agent#47）。
+3. **irq 按 CPU 维度栈式配对**：entry/exit 在同一 CPU 上按类别维护深度栈，
+   嵌套/并发不串扰、不丢不重；与 `/proc/interrupts`、`/proc/softirqs` 增量对账。
+
+> 本仓按**修正后语义**实现，并把对账断言写进正确性套件——不等 manage-agent 修，
+> 也不复制他们的 bug；同一张 kind 表两边各自实现，语义以本设计 + 黄金向量为准。
+
+## 4. 资源管理器页面（View::Resources，四段式）
+
+1. **压力总览条**：PSI（cpu/memory/io 的 some/full）+ 负载 + 瓶颈提示
+   （哪个资源 some 最高）。数据来自现有 `psi_status` 采集，无新增常驻采样。
+2. **归因表**（三 Tab，点行下钻）：
+   - **进程**：CPU/MEM/IO 排序与筛选，双击进现有进程详情；
+   - **调度分组**：pids、cpu.max、实际用量与节流比（`CgStats`），可跳调度页改限额；
+   - **容器**：runtime、container_id、pod_uid、cpu/mem/io 与 limits
+     （`ContainerInfo` 字段现成，#56 已验真实 K8s 布局）。
+3. **深度信号面板**：15 kind 按域分五组 chips（调度/存储/内存/网络/中断）→
+   选中 + 窗口时长（1/3/5/10s）→ **后台 worker 线程跑窗口**（与现有 2 秒采样线程
+   同模式，UI 不阻塞）→ 结果区：延迟类画桶直方图 + p99 标线；计数类显示总数 + top-N 表；
+   `unsupported` 显示 reason 与处置提示（需 root / 能力位缺失 / 被租约占用并给占用者）。
+   **权限口径**：GUI 非 root attach 失败 → 如实 `unsupported + reason` +
+   「sudo system-monitor ebpf-probe ...」提示；v1 不引 pkexec 提权，不伪造。
+4. **容器资源占比**：本机 CPU/内存按容器占比条（top 容器），与容器 Tab（明细）互补。
+
+**下钻数据流**：页面只消费现有采集（Usage / 分组 / container_list / PSI）+ 新探针
+窗口结果；不引入新的常驻数据源。
+
+## 5. 对外面与契约
+
+- MCP `ebpf_probe {kind, secs}`：L2（与 probe_attach 同级）；`Ok + state` 承载
+  unsupported；`ebpf_runqlat` 保留为 `kind=sched.runqlat` 别名（不破坏 #61 交付面）。
+- CLI `ebpf-probe --kind <k> [--secs N]`；输出单行 JSON（同 CLI 三态）。
+- 黄金向量按 kind 分批扩展（每 kind 至少一正一反），Rust + Go 双侧同跑不变。
+- `verify-evidence-contract.py` 新增段：kind 枚举、未知 kind 拒绝、unsupported 口径、
+  直方图/计数两类产出形状；三处同步测试把关工具面。
+
+## 6. 测试方案（三类全做）
+
+### 6.1 真实内核正确性（新 `scripts/verify-ebpf-kernel.sh`，特权容器 + tracefs）
+
+- **对账断言**（严格增量相等或同向，按 kind 注释写明口径）：
+  major_fault ↔ `/proc/vmstat pgmajfault`；irq.hardirq/softirq ↔
+  `/proc/interrupts`、`/proc/softirqs`；blockio ↔ `/proc/diskstats`；
+  tcp_retrans ↔ `/proc/net/netstat`；direct_reclaim ↔ vmstat 相关字段（实现期定精确字段）。
+- **配对压测**：并发同扇区 dd/fio（blockio）、中断压测（irq）、
+  stress-ng/cgroup 内存压力（direct_reclaim、oom）。
+- **降级路径**：无 rq 字段 / 无 tracefs / 租约占用 / 预算超限 → 断言
+  `unsupported + reason`。
+
+### 6.2 更大测试矩阵
+
+- 五发行版矩阵保留（纯 TUI 测试）；
+- 新增 **privileged eBPF CI job**（x86_64 runner 特权容器跑正确性子集）；
+- 本机 arm64（Apple Silicon VM 内核 7.0）跑同套 → 双架构覆盖；
+- 国产 Linux / 真实 ARM64 机器手工清单列为**发布门槛**（对齐 manage-agent#30 口径）。
+
+### 6.3 页面行为自动化
+
+- 视图模型纯函数化（排序/筛选/直方图→条形映射/unsupported 状态数据）→ 单测；
+- MCP 契约 e2e 段（§5）；
+- 真机目检清单（真实入口复验，用户既定规则）写进验收。
+
+## 7. 分期
+
+| 期 | 内容 |
+| --- | --- |
+| P1 骨架 | 探针框架泛化（runqlat 迁入）+ 资源页四段（归因/总览用现有采集即可用）+ 2 个代表 kind（延迟 `blockio.latency` 含 rq 字段降级、计数 `memory.oom`）+ 视图模型单测 + 契约段 |
+| P2 调度+内存域 | wakeup_latency、vfs×4、direct_reclaim、major_fault（含 pgmajfault 对账）+ 对应用例 |
+| P3 网络+中断域 | tcp_retrans、skb_drop、migrations、irq×2 + 黄金向量全量 + CI privileged job 全量 |
+
+每期独立可交付：PR → 容器/真机验证 → 合并 → 关单取证（沿用既有闭环）。
+
+## 8. 边界与后续
+
+- 不做火焰图 / On-CPU / Off-CPU（manage-agent#16 归属）；
+- 不做远程主机探针窗口（本机 only，同 container_list 口径）；
+- 不改共享 kind 表本身（扩表走既有跨仓流程）；
+- 与 manage-agent 各自实现同一张 kind 表，语义按本设计 §3 修正版 + 黄金向量；
+- TUI 不加资源页（单页结构，GUI 优先；如需后续另立单）。
+
+## 9. 验收标准（总）
+
+- [ ] 15 kind 全部经框架实现，CLI/MCP/页面三面同口径，未知 kind 拒绝；
+- [ ] 三个 P0 语义（rq 配对、major_fault 对账、irq CPU 维度）有真机对账/压测证据，
+      达不到即降级 unsupported + reason（有记录）；
+- [ ] 资源页四段可用，视图模型单测 + 契约 e2e 段 + 真机目检清单全过；
+- [ ] privileged eBPF CI job 上线并在 PR 上自动跑；
+- [ ] 三处同步（35 工具）与黄金向量双侧一致全绿。
