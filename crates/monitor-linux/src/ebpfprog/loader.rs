@@ -297,7 +297,19 @@ pub(super) fn collect_count(
 fn prog_name_for(event: &str) -> &'static str {
     match event {
         "sched_wakeup" => "on_wakeup",
+        "sched_waking" => "on_waking",
         "sched_switch" => "on_switch",
+        "mm_vmscan_direct_reclaim_begin" => "on_reclaim_begin",
+        "mm_vmscan_direct_reclaim_end" => "on_reclaim_end",
+        "sys_enter_read" => "on_enter_read",
+        "sys_exit_read" => "on_exit_read",
+        "sys_enter_write" => "on_enter_write",
+        "sys_exit_write" => "on_exit_write",
+        // open/fsync 探针的 C 函数名按 kind 命名（on_enter_open / on_enter_fsync）
+        "sys_enter_openat" => "on_enter_open",
+        "sys_exit_openat" => "on_exit_open",
+        "sys_enter_fsync" => "on_enter_fsync",
+        "sys_exit_fsync" => "on_exit_fsync",
         "block_rq_issue" => "on_rq_issue",
         "block_rq_complete" => "on_rq_complete",
         "block_bio_complete" => "on_bio_complete",
@@ -307,13 +319,15 @@ fn prog_name_for(event: &str) -> &'static str {
 }
 
 /// offsets map 的键 → 字段名（与 bpf/common.h 的 OFF_* 一致）。
-const OFFSET_KEYS: [(u32, &str); 6] = [
+const OFFSET_KEYS: [(u32, &str); 7] = [
     (0, "rq"),
     (1, "dev"),
     (2, "error"),
     (3, "pid"),
     (4, "sector"),
     (5, "nr_sector"),
+    // tracepoint 通用「触发者 pid」（字段名各事件不同：vmscan 只有 common_pid）
+    (6, "common_pid"),
 ];
 
 /// 把解析出的字段偏移写入 BPF map（0 = 该字段不存在）。

@@ -45,6 +45,10 @@
 | `blockio.latency` | 延迟类 | block_rq_issue + block_rq_complete | **rq 指针配对**（见下） |
 | `blockio.error` | 计数类（top-N） | block_bio_complete | 块设备 I/O 错误（坏盘预警，manage-agent#44 同表） |
 | `memory.oom` | 计数类（top-N） | oom:oom_mark_init / oom:mark_victim | OOM 触发次数（事件名跨内核候选） |
+| `sched.wakeup_latency` | 延迟类 | sched_waking + sched_switch | 唤醒→上核延迟（与 runqlat 的 wakeup→switch 区分） |
+| `vfs.read/write/open/fsync` | 延迟类 | sys_enter_* + sys_exit_* | 系统调用延迟（按 tid 配对；**不记完整路径**，只按任务名聚合） |
+| `memory.direct_reclaim` | 延迟类 | vmscan:mm_vmscan_direct_reclaim_begin/_end | 直接回收耗时（begin/end 按 pid 配对） |
+| `memory.major_fault` | 计数类（内核计数） | —（无 BPF 事件） | **内核没有区分 major/minor 的 tracepoint**（实测无 `exceptions:` 组）⇒ 走 `/proc/vmstat` 的 `pgmajfault` 权威计数增量，产出标注 `source=kernel-vmstat`，不伪装成 BPF 观测 |
 
 - **blockio 配对键 = request 指针（rq）**，禁用 (dev, sector)：并发同扇区 / 拆分合并 /
   部分完成都会让 (dev,sector) 错配（manage-agent#46 的 P0 正确性问题）。
