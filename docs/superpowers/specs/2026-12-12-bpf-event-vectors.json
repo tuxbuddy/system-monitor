@@ -13,6 +13,11 @@
       "description": "块 I/O 延迟"
     },
     {
+      "kind": "blockio.error",
+      "unit": "count",
+      "description": "块 I/O 错误"
+    },
+    {
       "kind": "net.tcp_retrans",
       "unit": "count",
       "description": "TCP 重传次数"
@@ -104,6 +109,56 @@
         "value": 850,
         "unit": "microseconds",
         "artifact_ref": "artifact_blk_001"
+      }
+    },
+    {
+      "name": "blockio_error_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.error",
+        "observed_at": "2026-12-12T00:00:16Z",
+        "value": 3,
+        "unit": "count",
+        "labels": {
+          "dev": 2048,
+          "dev_name": "sda",
+          "errors": 3,
+          "rd_errs": 2,
+          "wr_errs": 1,
+          "window": "5s"
+        }
+      }
+    },
+    {
+      "name": "blockio_error_sample_detail",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.error",
+        "observed_at": "2026-12-12T00:00:17Z",
+        "value": 1,
+        "unit": "count",
+        "labels": {
+          "dev": 2048,
+          "dev_name": "sda",
+          "sector": 2621440,
+          "error": 5,
+          "dir": "read",
+          "comm": "systemd-udevd"
+        }
+      }
+    },
+    {
+      "name": "blockio_error_wrong_unit_rejected",
+      "expect": "invalid",
+      "error_code": "unit_mismatch",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.error",
+        "observed_at": "2026-12-12T00:00:18Z",
+        "value": 1,
+        "unit": "microseconds"
       }
     },
     {

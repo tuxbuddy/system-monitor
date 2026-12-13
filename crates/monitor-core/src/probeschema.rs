@@ -38,6 +38,7 @@ pub struct EventKind {
 pub const EVENT_KINDS: &[EventKind] = &[
     EventKind { kind: "sched.runqlat", unit: "nanoseconds", description: "运行队列等待延迟" },
     EventKind { kind: "blockio.latency", unit: "microseconds", description: "块 I/O 延迟" },
+    EventKind { kind: "blockio.error", unit: "count", description: "块 I/O 错误" },
     EventKind { kind: "net.tcp_retrans", unit: "count", description: "TCP 重传次数" },
     EventKind { kind: "memory.oom", unit: "count", description: "OOM 事件次数" },
     EventKind { kind: "vfs.read", unit: "microseconds", description: "VFS 读延迟" },

@@ -30,6 +30,7 @@ type EventKind struct {
 var EventKinds = []EventKind{
 	{Kind: "sched.runqlat", Unit: "nanoseconds", Description: "运行队列等待延迟"},
 	{Kind: "blockio.latency", Unit: "microseconds", Description: "块 I/O 延迟"},
+	{Kind: "blockio.error", Unit: "count", Description: "块 I/O 错误"},
 	{Kind: "net.tcp_retrans", Unit: "count", Description: "TCP 重传次数"},
 	{Kind: "memory.oom", Unit: "count", Description: "OOM 事件次数"},
 	{Kind: "vfs.read", Unit: "microseconds", Description: "VFS 读延迟"},

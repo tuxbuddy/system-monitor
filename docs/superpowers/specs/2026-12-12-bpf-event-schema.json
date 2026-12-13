@@ -19,6 +19,7 @@
       "enum": [
         "sched.runqlat",
         "blockio.latency",
+        "blockio.error",
         "net.tcp_retrans",
         "memory.oom",
         "vfs.read",
