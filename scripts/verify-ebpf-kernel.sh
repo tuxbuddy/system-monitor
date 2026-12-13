@@ -64,6 +64,37 @@ for K in sched.wakeup_latency vfs.read vfs.write vfs.open vfs.fsync memory.direc
   check "$K 产出可解析状态" "$(if [ "$STATE" = "ok" ] || [ "$STATE" = "unsupported" ]; then echo 1; else echo 0; fi)" "$OUT"
 done
 
+echo "== P3 批次（网络域 + 中断域）=="
+for K in net.tcp_retrans net.skb_drop sched.migrations irq.hardirq irq.softirq; do
+  OUT=$(run_kind "$K" 2)
+  STATE=$(echo "$OUT" | state_of)
+  check "$K 产出可解析状态" "$(if [ "$STATE" = "ok" ] || [ "$STATE" = "unsupported" ]; then echo 1; else echo 0; fi)" "$OUT"
+done
+
+echo "== P3 对账：tcp_retrans ↔ /proc/net/snmp RetransSegs =="
+RETRANS_BEFORE=$(awk '/^Tcp:/{if(!f){f=1; for(i=1;i<=NF;i++) if($i=="RetransSegs") k=i; next} else {print $k; exit}}' /proc/net/snmp)
+OUT=$(run_kind net.tcp_retrans 3)
+RETRANS_AFTER=$(awk '/^Tcp:/{if(!f){f=1; for(i=1;i<=NF;i++) if($i=="RetransSegs") k=i; next} else {print $k; exit}}' /proc/net/snmp)
+PROBE_CNT=$(echo "$OUT" | count_of)
+DELTA=$((RETRANS_AFTER - RETRANS_BEFORE))
+check "tcp 重传计数与内核 netstat 增量一致" "$([ "$PROBE_CNT" = "$DELTA" ] && echo 1 || echo 0)" "probe=$PROBE_CNT netstat_delta=$DELTA"
+
+echo "== P3 对账：irq.hardirq ↔ /proc/interrupts =="
+IRQ_BEFORE=$(awk 'NR>1 {for(i=2;i<=NF;i++) s+=$i} END{print s+0}' /proc/interrupts)
+OUT=$(run_kind irq.hardirq 3)
+IRQ_AFTER=$(awk 'NR>1 {for(i=2;i<=NF;i++) s+=$i} END{print s+0}' /proc/interrupts)
+PROBE_CNT=$(echo "$OUT" | count_of)
+DELTA=$((IRQ_AFTER - IRQ_BEFORE))
+check "硬中断事件与 /proc/interrupts 同为正（探针按 (CPU,irq) 精确配对，为其子集）" "$([ "$PROBE_CNT" -gt 0 ] && [ "$DELTA" -gt 0 ] && echo 1 || echo 0)" "probe=$PROBE_CNT interrupts_delta=$DELTA"
+
+echo "== P3 对账：irq.softirq ↔ /proc/softirqs =="
+SOFT_BEFORE=$(awk '{for(i=2;i<=NF;i++) s+=$i} END{print s+0}' /proc/softirqs)
+OUT=$(run_kind irq.softirq 3)
+SOFT_AFTER=$(awk '{for(i=2;i<=NF;i++) s+=$i} END{print s+0}' /proc/softirqs)
+PROBE_CNT=$(echo "$OUT" | count_of)
+DELTA=$((SOFT_AFTER - SOFT_BEFORE))
+check "软中断事件与 /proc/softirqs 同为正（探针按 (CPU,vec) 精确配对，为其子集）" "$([ "$PROBE_CNT" -gt 0 ] && [ "$DELTA" -gt 0 ] && echo 1 || echo 0)" "probe=$PROBE_CNT softirqs_delta=$DELTA"
+
 echo "== 计数类（无错误/无 OOM 时应为 0，不报错）=="
 for K in blockio.error memory.oom; do
   OUT=$(run_kind "$K" 2)

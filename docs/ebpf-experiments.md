@@ -49,6 +49,11 @@
 | `vfs.read/write/open/fsync` | 延迟类 | sys_enter_* + sys_exit_* | 系统调用延迟（按 tid 配对；**不记完整路径**，只按任务名聚合） |
 | `memory.direct_reclaim` | 延迟类 | vmscan:mm_vmscan_direct_reclaim_begin/_end | 直接回收耗时（begin/end 按 pid 配对） |
 | `memory.major_fault` | 计数类（内核计数） | —（无 BPF 事件） | **内核没有区分 major/minor 的 tracepoint**（实测无 `exceptions:` 组）⇒ 走 `/proc/vmstat` 的 `pgmajfault` 权威计数增量，产出标注 `source=kernel-vmstat`，不伪装成 BPF 观测 |
+| `net.tcp_retrans` | 计数类 | tcp:tcp_retransmit_skb | TCP 重传段（对账：`/proc/net/snmp` 的 `Tcp: RetransSegs` 增量） |
+| `net.skb_drop` | 计数类 | skb:kfree_skb | 协议栈丢包（按 `skb_drop_reason` 归类；老内核无 reason 字段 ⇒ 降级，不伪造原因名） |
+| `sched.migrations` | 计数类 | sched:sched_migrate_task | 任务跨 CPU 迁移次数 |
+| `irq.hardirq` | 延迟类 | irq:irq_handler_entry/_exit | 硬中断耗时；**配对键 = (CPU, irq 号)** ⇒ 同 IRQ 跨 CPU 并发不串扰、同 CPU 不同 IRQ 嵌套不串扰（manage-agent#48 的正确性要求） |
+| `irq.softirq` | 延迟类 | irq:softirq_entry/_exit | 软中断耗时；**配对键 = (CPU, vec)**（对账：`/proc/softirqs` 增量） |
 
 - **blockio 配对键 = request 指针（rq）**，禁用 (dev, sector)：并发同扇区 / 拆分合并 /
   部分完成都会让 (dev,sector) 错配（manage-agent#46 的 P0 正确性问题）。

@@ -66,6 +66,11 @@ pub enum ProbeId {
     BlockioError,
     MemoryOom,
     MemoryMajorFault,
+    NetTcpRetransmit,
+    NetSkbDrop,
+    SchedMigrations,
+    IrqHardirq,
+    IrqSoftirq,
 }
 
 /// 一个 kind 的完整描述。
@@ -286,6 +291,93 @@ pub const SPECS: &[ProbeSpec] = &[ProbeSpec {
     source: ProbeSource::Vmstat,
     vmstat_field: Some("pgmajfault"),
 }, ProbeSpec {
+    kind: "net.tcp_retrans",
+    carrier: Carrier::Count,
+    unit: "count",
+    id: ProbeId::NetTcpRetransmit,
+    attaches: &[Attach {
+        category: "tcp",
+        event: "tcp_retransmit_skb",
+        alt_event: None,
+    }],
+    precondition: None,
+    requires: &["common_pid"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "net.skb_drop",
+    carrier: Carrier::Count,
+    unit: "count",
+    id: ProbeId::NetSkbDrop,
+    attaches: &[Attach {
+        category: "skb",
+        event: "kfree_skb",
+        alt_event: None,
+    }],
+    precondition: None,
+    // ≥5.17 有 reason 枚举；老内核无 ⇒ 降级（不伪造原因名）
+    requires: &["reason"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "sched.migrations",
+    carrier: Carrier::Count,
+    unit: "count",
+    id: ProbeId::SchedMigrations,
+    attaches: &[Attach {
+        category: "sched",
+        event: "sched_migrate_task",
+        alt_event: None,
+    }],
+    precondition: None,
+    requires: &["pid"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "irq.hardirq",
+    carrier: Carrier::Latency,
+    unit: "microseconds",
+    id: ProbeId::IrqHardirq,
+    // 配对键 = (CPU, irq)：含 CPU 防并发串扰，含 irq 防同 CPU 嵌套串扰
+    attaches: &[
+        Attach {
+            category: "irq",
+            event: "irq_handler_entry",
+            alt_event: None,
+        },
+        Attach {
+            category: "irq",
+            event: "irq_handler_exit",
+            alt_event: None,
+        },
+    ],
+    precondition: None,
+    requires: &["irq"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
+    kind: "irq.softirq",
+    carrier: Carrier::Latency,
+    unit: "microseconds",
+    id: ProbeId::IrqSoftirq,
+    // 配对键 = (CPU, vec)
+    attaches: &[
+        Attach {
+            category: "irq",
+            event: "softirq_entry",
+            alt_event: None,
+        },
+        Attach {
+            category: "irq",
+            event: "softirq_exit",
+            alt_event: None,
+        },
+    ],
+    precondition: None,
+    requires: &["vec"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
+}, ProbeSpec {
     kind: "blockio.error",
     carrier: Carrier::Count,
     unit: "count",
@@ -366,7 +458,22 @@ pub fn elf_bytes(id: ProbeId) -> &'static [u8] {
             include_bytes!(concat!(env!("OUT_DIR"), "/probes/memory_oom.o"))
         }
         // vmstat 来源不需要 ELF（run_probe 按 source 分流，不会走到这里）
-        ProbeId::MemoryMajorFault => &[]
+        ProbeId::MemoryMajorFault => &[],
+        ProbeId::NetTcpRetransmit => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/net_tcp_retransmit.o"))
+        }
+        ProbeId::NetSkbDrop => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/net_skb_drop.o"))
+        }
+        ProbeId::SchedMigrations => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/sched_migrations.o"))
+        }
+        ProbeId::IrqHardirq => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/irq_hardirq.o"))
+        }
+        ProbeId::IrqSoftirq => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/irq_softirq.o"))
+        }
     }
 }
 
@@ -631,6 +738,32 @@ mod tests {
         assert_eq!(d.unit, "microseconds");
         assert_eq!(d.attaches.len(), 2);
         assert_eq!(d.attaches[0].event, "mm_vmscan_direct_reclaim_begin");
+    }
+
+    #[test]
+    fn p3_kinds_registered() {
+        let t = spec_for("net.tcp_retrans").expect("net.tcp_retrans 应已注册");
+        assert_eq!(t.carrier, Carrier::Count);
+        assert_eq!(t.unit, "count");
+        assert_eq!(t.attaches[0].event, "tcp_retransmit_skb");
+        let s = spec_for("net.skb_drop").expect("net.skb_drop 应已注册");
+        assert_eq!(s.carrier, Carrier::Count);
+        assert_eq!(s.attaches[0].event, "kfree_skb");
+        // 老内核无 reason 字段 ⇒ 必须降级（requires 强制）
+        assert_eq!(s.requires, &["reason"]);
+        let m = spec_for("sched.migrations").expect("sched.migrations 应已注册");
+        assert_eq!(m.carrier, Carrier::Count);
+        assert_eq!(m.attaches[0].event, "sched_migrate_task");
+        // irq 两个 kind：延迟类，(CPU,irq) / (CPU,vec) 配对 ⇒ 各自两个 attach 点
+        for k in ["irq.hardirq", "irq.softirq"] {
+            let i = spec_for(k).expect("irq kind 应已注册");
+            assert_eq!(i.carrier, Carrier::Latency);
+            assert_eq!(i.unit, "microseconds");
+            assert_eq!(i.attaches.len(), 2);
+        }
+        // 字段名不同：irq 用 irq，softirq 用 vec
+        assert_eq!(spec_for("irq.hardirq").unwrap().requires, &["irq"]);
+        assert_eq!(spec_for("irq.softirq").unwrap().requires, &["vec"]);
     }
 
     #[test]
