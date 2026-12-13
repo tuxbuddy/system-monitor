@@ -2,7 +2,7 @@
 //!
 //! 页面渲染留在 app.rs；本模块只做数据整形与派生计算。
 
-use monitor_core::psi::{PsiLine, PsiResource, PsiSnapshot};
+use monitor_core::psi::PsiSnapshot;
 use monitor_linux::cgroup::GroupState;
 use monitor_linux::container::ContainerInfo;
 use monitor_linux::procstats::ProcUsage;
@@ -183,8 +183,11 @@ pub fn unsupported_hint(reason: &str) -> String {
     }
 }
 
-/// 调度分组行（归因表用）：(名称, cpu_max%, 进程数, 权重, 节流比)。
-pub fn group_rows(groups: &[GroupState]) -> Vec<(String, Option<u32>, usize, u32, Option<f64>)> {
+/// 调度分组行（归因表用）。
+pub type GroupRow = (String, Option<u32>, usize, u32, Option<f64>);
+
+/// 取调度分组的展示行：名称 / cpu_max% / 进程数 / 权重 / 节流比。
+pub fn group_rows(groups: &[GroupState]) -> Vec<GroupRow> {
     groups
         .iter()
         .map(|g| {
@@ -209,6 +212,7 @@ pub fn group_rows(groups: &[GroupState]) -> Vec<(String, Option<u32>, usize, u32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monitor_core::psi::{PsiLine, PsiResource};
 
     fn proc(pid: i32, comm: &str, cpu: f32) -> ProcUsage {
         ProcUsage {

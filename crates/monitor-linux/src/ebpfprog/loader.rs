@@ -220,7 +220,7 @@ pub(super) fn collect_count(
             if !(observed - 1).is_multiple_of(rate) {
                 continue;
             }
-            let pid = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
+            // 计数类聚合键用 comm（[:dev]）；pid 不参与聚合（保留在事件里供上层用）
             let dev = u32::from_le_bytes(bytes[12..16].try_into().unwrap_or([0; 4]));
             let comm = String::from_utf8_lossy(&bytes[16..32])
                 .trim_end_matches('\0')

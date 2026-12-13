@@ -171,7 +171,8 @@ pub fn elf_bytes(id: ProbeId) -> &'static [u8] {
 
 /// 解析 tracefs 的 format 文件 → 字段名 → 偏移。
 ///
-/// format 行形如：	field:unsigned int nr_sector;	offset:24;	size:4;	signed:0;
+/// format 行形如（字段间以 TAB 分隔）：
+/// field:unsigned int nr_sector; TAB offset:24; TAB size:4; TAB signed:0;
 /// 解析失败即不收录该字段（不猜偏移）。
 pub fn parse_format_offsets(text: &str) -> FieldMap {
     let mut out = FieldMap::new();
@@ -240,14 +241,19 @@ pub fn resolve_fields(root: &Path, spec: &ProbeSpec) -> Result<Vec<(String, Fiel
         let fields = parse_format_offsets(&text);
         out.push((event, fields));
     }
-    // 必需字段必须在首个事件里齐全（配对键所在事件）
-    if let Some((_, fields)) = out.first() {
-        for req in spec.requires {
-            if !fields.contains_key(*req) {
-                return Err(format!(
-                    "tracefs 事件缺少字段 {req}（该内核/回移端口不支持）——按契约降级，不产出可能错配的读数"
-                ));
-            }
+    // 必需字段按**所有 attach 事件的字段并集**判定：
+    // 配对键可能分散在两个事件（如 runqlat：wakeup 的 pid + switch 的 next_pid）。
+    let mut merged = FieldMap::new();
+    for (_, fields) in &out {
+        for (k, v) in fields {
+            merged.entry(k.clone()).or_insert(*v);
+        }
+    }
+    for req in spec.requires {
+        if !merged.contains_key(*req) {
+            return Err(format!(
+                "tracefs 事件缺少字段 {req}（该内核/回移端口不支持）——按契约降级，不产出可能错配的读数"
+            ));
         }
     }
     Ok(out)
@@ -336,6 +342,34 @@ mod tests {
         };
         let e = resolve_fields(&dir, &spec).expect_err("缺 rq 必须降级");
         assert!(e.contains("rq"), "{e}");
+        // 必需字段分散在两个事件时（并集）应通过
+        let spec_split = ProbeSpec {
+            attaches: &[
+                Attach {
+                    category: "block",
+                    event: "block_rq_issue",
+                    alt_event: None,
+                },
+                Attach {
+                    category: "block",
+                    event: "block_rq_complete",
+                    alt_event: None,
+                },
+            ],
+            requires: &["dev", "sector"],
+            ..spec
+        };
+        let ev2 = dir.join("events/block/block_rq_complete");
+        std::fs::create_dir_all(&ev2).unwrap();
+        std::fs::write(
+            ev2.join("format"),
+            "field:unsigned int sector;\toffset:16;\tsize:8;\tsigned:0;\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_fields(&dir, &spec_split).is_ok(),
+            "字段分散在两个 attach 事件时应按并集判定"
+        );
         // 事件不存在也要降级
         let spec2 = ProbeSpec {
             attaches: &[Attach {
