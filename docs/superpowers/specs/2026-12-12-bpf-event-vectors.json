@@ -96,6 +96,26 @@
       "kind": "cpu.throttling",
       "unit": "percent",
       "description": "CPU 节流占比（nr_throttled/nr_periods）"
+    },
+    {
+      "kind": "blockio.q2g",
+      "unit": "microseconds",
+      "description": "块 I/O 延迟 Q2G（进队列→获得请求）"
+    },
+    {
+      "kind": "blockio.q2d",
+      "unit": "microseconds",
+      "description": "块 I/O 延迟 Q2D（进队列→下发驱动）"
+    },
+    {
+      "kind": "blockio.d2c",
+      "unit": "microseconds",
+      "description": "块 I/O 延迟 D2C（下发→完成）"
+    },
+    {
+      "kind": "blockio.io_size",
+      "unit": "bytes",
+      "description": "块 I/O 大小分布"
     }
   ],
   "event_cases": [
@@ -652,6 +672,88 @@
         "observed_at": "2026-12-14T00:00:04Z",
         "value": 1,
         "unit": "count"
+      }
+    },
+    {
+      "name": "blockio_q2g_ok",
+      "note": "blockio 三段定位 Q2G（进队列→获得请求）直方图批次，manage-agent#71",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.q2g",
+        "observed_at": "2026-12-15T00:00:00Z",
+        "value": 128,
+        "unit": "microseconds",
+        "artifact_ref": "artifact_q2g_001",
+        "labels": {
+          "dev": "254:1",
+          "dev_name": "nvme0n1",
+          "quality": "valid"
+        }
+      }
+    },
+    {
+      "name": "blockio_q2d_ok",
+      "note": "Q2D（进队列→下发驱动，含 Q2G）直方图批次",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.q2d",
+        "observed_at": "2026-12-15T00:00:01Z",
+        "value": 256,
+        "unit": "microseconds",
+        "artifact_ref": "artifact_q2d_001",
+        "labels": {
+          "dev": "254:1",
+          "quality": "valid"
+        }
+      }
+    },
+    {
+      "name": "blockio_d2c_ok",
+      "note": "D2C（下发→完成）直方图批次",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.d2c",
+        "observed_at": "2026-12-15T00:00:02Z",
+        "value": 512,
+        "unit": "microseconds",
+        "artifact_ref": "artifact_d2c_001",
+        "labels": {
+          "dev": "254:1",
+          "quality": "degraded",
+          "degraded_reason": "同扇区并发在途配对冲突 1 次"
+        }
+      }
+    },
+    {
+      "name": "blockio_io_size_ok",
+      "note": "IO 大小分布直方图批次（unit=bytes，契约首个 bytes 单位 kind）",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.io_size",
+        "observed_at": "2026-12-15T00:00:03Z",
+        "value": 4096,
+        "unit": "bytes",
+        "artifact_ref": "artifact_iosize_001",
+        "labels": {
+          "dev": "254:1",
+          "quality": "valid"
+        }
+      }
+    },
+    {
+      "name": "blockio_io_size_wrong_unit_rejected",
+      "expect": "invalid",
+      "error_code": "unit_mismatch",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "blockio.io_size",
+        "observed_at": "2026-12-15T00:00:04Z",
+        "value": 4096,
+        "unit": "microseconds"
       }
     }
   ],

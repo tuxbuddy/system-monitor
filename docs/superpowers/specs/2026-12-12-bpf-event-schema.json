@@ -35,7 +35,11 @@
         "sched.migrations",
         "disk.smart",
         "memory.edac",
-        "cpu.throttling"
+        "cpu.throttling",
+        "blockio.q2g",
+        "blockio.q2d",
+        "blockio.d2c",
+        "blockio.io_size"
       ],
       "description": "事件种类；与 kind 命名表一一对应，单位固定。"
     },
@@ -53,7 +57,8 @@
         "nanoseconds",
         "microseconds",
         "count",
-        "percent"
+        "percent",
+        "bytes"
       ]
     },
     "labels": {

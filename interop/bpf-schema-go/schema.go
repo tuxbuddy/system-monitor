@@ -47,6 +47,10 @@ var EventKinds = []EventKind{
 	{Kind: "disk.smart", Unit: "count", Description: "磁盘 SMART 劣化计数"},
 	{Kind: "memory.edac", Unit: "count", Description: "EDAC 内存纠错计数"},
 	{Kind: "cpu.throttling", Unit: "percent", Description: "CPU 节流占比（nr_throttled/nr_periods）"},
+	{Kind: "blockio.q2g", Unit: "microseconds", Description: "块 I/O 延迟 Q2G（进队列→获得请求）"},
+	{Kind: "blockio.q2d", Unit: "microseconds", Description: "块 I/O 延迟 Q2D（进队列→下发驱动）"},
+	{Kind: "blockio.d2c", Unit: "microseconds", Description: "块 I/O 延迟 D2C（下发→完成）"},
+	{Kind: "blockio.io_size", Unit: "bytes", Description: "块 I/O 大小分布"},
 }
 
 // Error 携带稳定错误码（跨语言一致性判定用，勿随意改动）。
