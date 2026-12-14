@@ -44,6 +44,7 @@ int on_kfree_skb(void *ctx) {
         return 0;
     }
     e->value = 1;
+    e->cgroup_id = bpf_get_current_cgroup_id();
     e->pid = 0;
     e->dev = 0;
     bpf_get_current_comm(e->comm, sizeof(e->comm));

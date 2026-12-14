@@ -38,6 +38,7 @@ int on_retransmit(void *ctx) {
         return 0;
     }
     e->value = 1;
+    e->cgroup_id = bpf_get_current_cgroup_id();
     if (off && *off)
         bpf_probe_read_kernel(&pid, sizeof(pid), (void *)ctx + *off);
     e->pid = pid;

@@ -87,6 +87,7 @@ int on_softirq_exit(void *ctx) {
         return 0;
     }
     e->value = delta / 1000; /* 纳秒 → 微秒 */
+    e->cgroup_id = bpf_get_current_cgroup_id();
     e->pid = 0;
     e->dev = vec;
     bpf_get_current_comm(e->comm, sizeof(e->comm));

@@ -85,6 +85,7 @@ int on_reclaim_end(struct reclaim_ctx *ctx) {
         return 0;
     }
     e->value = delta / 1000; /* 纳秒 → 微秒 */
+    e->cgroup_id = bpf_get_current_cgroup_id();
     e->pid = pid;
     e->dev = 0;
     bpf_get_current_comm(e->comm, sizeof(e->comm));

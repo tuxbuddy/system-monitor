@@ -93,6 +93,7 @@ int on_switch(struct switch_ctx *ctx) {
         return 0;
     }
     e->value = delta;
+    e->cgroup_id = bpf_get_current_cgroup_id();
     e->pid = pid;
     e->dev = 0;
     __builtin_memcpy(e->comm, ctx->next_comm, 16);

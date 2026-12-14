@@ -189,6 +189,51 @@ pub fn parse_cgroup_path(path: &str) -> Option<ContainerIdentity> {
     Some(ContainerIdentity { runtime: rt, container_id: cid, container_name: cname, ..Default::default() })
 }
 
+/// PSI 单行（avg10/avg60/avg300/total）。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PressureLine {
+    pub avg10: f64,
+    pub avg60: f64,
+    pub avg300: f64,
+    pub total: u64,
+}
+
+/// 解析 cgroup v2 的 `<name>.pressure`（some/full 两段）。
+pub fn parse_pressure(text: &str) -> (Option<PressureLine>, Option<PressureLine>) {
+    let mut some = None;
+    let mut full = None;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let kind = it.next().unwrap_or("");
+        let mut vals = PressureLine::default();
+        for kv in it {
+            let Some((k, v)) = kv.split_once('=') else {
+                continue;
+            };
+            match k {
+                "avg10" => vals.avg10 = v.parse().unwrap_or(0.0),
+                "avg60" => vals.avg60 = v.parse().unwrap_or(0.0),
+                "avg300" => vals.avg300 = v.parse().unwrap_or(0.0),
+                "total" => vals.total = v.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        match kind {
+            "some" => some = Some(vals),
+            "full" => full = Some(vals),
+            _ => {}
+        }
+    }
+    (some, full)
+}
+
+/// cgroup id = cgroup 目录的 kernfs inode 号（内核 cgroup id 即此 inode），
+/// 与 BPF `bpf_get_current_cgroup_id()` 对齐 ⇒ 可把内核事件归因到容器。
+pub fn cgroup_id_of(dir: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).ok().map(|m| m.ino())
+}
+
 /// 容器的一次采集结果。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContainerInfo {
@@ -202,10 +247,25 @@ pub struct ContainerInfo {
     pub cpu_usage_usec: Option<u64>,
     /// cpu.max 原文（"max" 或 "quota period"）。
     pub cpu_max: Option<String>,
+    /// CPU 配额周期数（cpu.stat nr_periods）：容器被限速的周期数。
+    pub cpu_nr_periods: Option<u64>,
+    /// 被节流（限速）次数（cpu.stat nr_throttled）。
+    pub cpu_nr_throttled: Option<u64>,
+    /// 节流累计时长（微秒，cpu.stat throttled_usec）。
+    pub cpu_throttled_usec: Option<u64>,
+    /// cgroup id（= cgroup 目录的 kernfs inode 号）：与 BPF
+    /// `bpf_get_current_cgroup_id()` 对齐，用于把内核事件归因到容器。
+    pub cgroup_id: Option<u64>,
     /// 当前内存占用（字节）。
     pub memory_current: Option<u64>,
     /// memory.max 原文。
     pub memory_max: Option<String>,
+    /// memory.high 原文（软限；"max" 表示不限）。
+    pub memory_high: Option<String>,
+    /// memory.pressure 的 some（PSI）。
+    pub memory_pressure_some: Option<PressureLine>,
+    /// memory.pressure 的 full（PSI；内存回收吃满时 > 0）。
+    pub memory_pressure_full: Option<PressureLine>,
     /// pids.max 原文（"max" 或上限数字；与 cpu.max / memory.max 同构）。
     pub pids_max: Option<String>,
     /// 累计读字节（io.stat）。
@@ -240,8 +300,19 @@ impl ContainerInfo {
             "pids": self.pids,
             "cpu_usage_usec": self.cpu_usage_usec,
             "cpu_max": self.cpu_max,
+            "cpu_nr_periods": self.cpu_nr_periods,
+            "cpu_nr_throttled": self.cpu_nr_throttled,
+            "cpu_throttled_usec": self.cpu_throttled_usec,
+            "cgroup_id": self.cgroup_id,
             "memory_current": self.memory_current,
             "memory_max": self.memory_max,
+            "memory_high": self.memory_high,
+            "memory_pressure_some": self.memory_pressure_some.map(|p| json!({
+                "avg10": p.avg10, "avg60": p.avg60, "avg300": p.avg300, "total": p.total,
+            })),
+            "memory_pressure_full": self.memory_pressure_full.map(|p| json!({
+                "avg10": p.avg10, "avg60": p.avg60, "avg300": p.avg300, "total": p.total,
+            })),
             "pids_max": self.pids_max,
             "io_read_bytes": self.io_read_bytes,
             "io_write_bytes": self.io_write_bytes,
@@ -274,6 +345,50 @@ impl ContainerInfo {
             }
             out.push(rec);
         };
+
+        // ---- 容器级瓶颈证据（issue #72）----
+        push(
+            "container.cpu.throttled",
+            self.cpu_nr_throttled.map(|v| json!(v)),
+            "count",
+            "instant",
+            Some("cpu.stat 无 nr_throttled：该 cgroup 未提供 CPU 配额节流计数".to_string()),
+        );
+        push(
+            "container.cpu.throttled_usec",
+            self.cpu_throttled_usec.map(|v| json!(v)),
+            "microseconds",
+            "instant",
+            Some("cpu.stat 无 throttled_usec：读不到节流累计时长".to_string()),
+        );
+        push(
+            "container.memory.high",
+            self.memory_high.as_ref().map(|v| json!(v)),
+            "text",
+            "instant",
+            Some("读不到 memory.high：该 cgroup 未提供内存软限".to_string()),
+        );
+        push(
+            "container.memory.pressure.some",
+            self.memory_pressure_some.map(|p| json!(p.avg10)),
+            "percent",
+            "avg10",
+            Some("读不到 memory.pressure：该 cgroup 未提供 PSI 压力".to_string()),
+        );
+        push(
+            "container.memory.pressure.full",
+            self.memory_pressure_full.map(|p| json!(p.avg10)),
+            "percent",
+            "avg10",
+            Some("读不到 memory.pressure：该 cgroup 未提供 PSI 压力".to_string()),
+        );
+        push(
+            "container.cgroup_id",
+            self.cgroup_id.map(|v| json!(v.to_string())),
+            "text",
+            "instant",
+            Some("读不到 cgroup 目录 inode：无法与内核事件对齐".to_string()),
+        );
 
         push("container.identity.runtime", Some(json!(self.identity.runtime.as_str())), "text", "instant", None);
         push(
@@ -515,14 +630,27 @@ fn collect_container(root: &Path, rel: &str, identity: ContainerIdentity) -> Con
         .min()
         .and_then(|ticks| boot_time_secs().map(|bt| evidence::rfc3339_utc(bt + ticks / clock_ticks())));
 
+    // 内存压力（cgroup v2 的 memory.pressure；缺失 ⇒ None，证据层标 unsupported）
+    let (mp_some, mp_full) = std::fs::read_to_string(dir.join("memory.pressure"))
+        .map(|t| parse_pressure(&t))
+        .unwrap_or((None, None));
+
     ContainerInfo {
         identity,
         cgroup_path: rel.to_string(),
         pids: Some(procs.len() as u64),
         cpu_usage_usec: cpu_stat.get("usage_usec").copied(),
         cpu_max: std::fs::read_to_string(dir.join("cpu.max")).ok().map(|s| s.trim().to_string()),
+        // CPU 配额节流（issue #72：原先只取 usage_usec，把节流字段丢了）
+        cpu_nr_periods: cpu_stat.get("nr_periods").copied(),
+        cpu_nr_throttled: cpu_stat.get("nr_throttled").copied(),
+        cpu_throttled_usec: cpu_stat.get("throttled_usec").copied(),
+        cgroup_id: cgroup_id_of(&dir),
         memory_current: read_u64(&dir.join("memory.current")),
         memory_max: std::fs::read_to_string(dir.join("memory.max")).ok().map(|s| s.trim().to_string()),
+        memory_high: std::fs::read_to_string(dir.join("memory.high")).ok().map(|s| s.trim().to_string()),
+        memory_pressure_some: mp_some,
+        memory_pressure_full: mp_full,
         pids_max: std::fs::read_to_string(dir.join("pids.max")).ok().map(|s| s.trim().to_string()),
         io_read_bytes: io_stat.get("rbytes").copied(),
         io_write_bytes: io_stat.get("wbytes").copied(),

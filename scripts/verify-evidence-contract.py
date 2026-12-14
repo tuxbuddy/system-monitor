@@ -222,6 +222,50 @@ def main():
                   (not er_err) and er.get("state") == "unsupported"
                   and bool(str(er.get("reason") or "").strip()),
                   json.dumps(er, ensure_ascii=False)[:300])
+
+            # ---- 容器级瓶颈归因（#72）：trusted 下结论面 ----
+            # 无容器 cgroup 视图 ⇒ unsupported+reason；有容器 ⇒ ok + 每容器归因 + 证据链。
+            bn, bn_err = rpc(proc2, 52, "container_bottleneck", {"secs": 1})
+            check("MCP container_bottleneck（trusted）给出合法结论而非错误",
+                  (not bn_err) and bn.get("state") in ("ok", "unsupported"),
+                  json.dumps(bn, ensure_ascii=False)[:300])
+            if bn.get("state") == "ok":
+                items = bn.get("containers")
+                check("归因返回容器条目且与 count 一致",
+                      isinstance(items, list) and len(items) == bn.get("count"),
+                      json.dumps(bn, ensure_ascii=False)[:300])
+                bad_att = [it for it in (items or [])
+                           if not str((it.get("attribution") or {}).get("kind") or "")
+                           or not str((it.get("attribution") or {}).get("label") or "")
+                           or not str((it.get("attribution") or {}).get("basis") or "")]
+                check("每个容器归因都带 kind/label/basis（判据不省略）",
+                      not bad_att, json.dumps(bad_att, ensure_ascii=False)[:300])
+                bad_q = [it for it in (items or [])
+                         if (it.get("attribution") or {}).get("quality") not in ("valid", "unsupported")]
+                check("归因 quality 只有 valid/unsupported 两态",
+                      not bad_q, json.dumps(bad_q, ensure_ascii=False)[:300])
+                evs = bn.get("evidence")
+                check("归因结论带证据链且每容器至少一条",
+                      isinstance(evs, list) and len(evs) >= len(items or []),
+                      json.dumps(evs, ensure_ascii=False)[:300])
+                check("证据链字段齐（evidence_id/resource_id/kind）",
+                      all(str(e.get("evidence_id") or "") and str(e.get("resource_id") or "")
+                          and str(e.get("kind") or "") for e in (evs or [])),
+                      json.dumps(evs, ensure_ascii=False)[:300])
+                no_reason4 = [e for e in (evs or [])
+                              if e.get("quality") != "valid" and not str(e.get("reason") or "").strip()]
+                check("非 valid 的归因证据必须带原因", not no_reason4,
+                      json.dumps(no_reason4, ensure_ascii=False)[:300])
+                check("带 IO 时延窗口说明（io_window）",
+                      isinstance(bn.get("io_window"), dict),
+                      json.dumps(bn.get("io_window"), ensure_ascii=False)[:200])
+            else:
+                check("容器不可见时 container_bottleneck 必带 reason",
+                      bool(str(bn.get("reason") or "").strip()),
+                      json.dumps(bn, ensure_ascii=False)[:300])
+                if os.environ.get("SM_EXPECT_CONTAINERS") == "1":
+                    check("宿主视图下 container_bottleneck 应为 ok", False,
+                          json.dumps(bn, ensure_ascii=False)[:300])
         finally:
             proc2.terminate()
             try:
@@ -249,6 +293,12 @@ def main():
         dtxt = json.dumps(denied, ensure_ascii=False)
         check("readonly 下 ebpf_runqlat 被策略拒绝（L2，与 probe_attach 同级）",
               is_denied and "policy_denied" in dtxt and "L2" in dtxt, dtxt[:300])
+
+        # ---- 容器级瓶颈归因（#72）：readonly 下 L2 策略拒绝（要跑 IO 时延窗口）----
+        bnd, bnd_err = rpc(proc, 53, "container_bottleneck", {}, expect_error=True)
+        bntxt = json.dumps(bnd, ensure_ascii=False)
+        check("readonly 下 container_bottleneck 被策略拒绝（L2）",
+              bnd_err and "policy_denied" in bntxt and "L2" in bntxt, bntxt[:300])
 
         # ---- 探针家族（#61/P1）：kind 枚举 + 未知 kind 拒绝 + 两类产出形状 ----
         known = ["sched.runqlat", "sched.wakeup_latency", "vfs.read", "vfs.write",

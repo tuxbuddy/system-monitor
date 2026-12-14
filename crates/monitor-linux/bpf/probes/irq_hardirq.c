@@ -91,6 +91,7 @@ int on_irq_exit(void *ctx) {
         return 0;
     }
     e->value = delta / 1000; /* 纳秒 → 微秒 */
+    e->cgroup_id = bpf_get_current_cgroup_id();
     e->pid = 0;
     e->dev = irq; /* 以 dev 位承载 irq 号（便于聚合键区分） */
     bpf_get_current_comm(e->comm, sizeof(e->comm));

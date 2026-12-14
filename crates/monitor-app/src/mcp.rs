@@ -85,9 +85,44 @@ pub struct Server {
     probe_cache: HashMap<String, (monitor_linux::probe::Snapshot, Instant)>,
     /// 当前活动探针所在主机：None=无，Some(None)=本机，Some(Some(host))=远端。
     probe_active: Option<Option<remote::SshTarget>>,
+    /// 上次容器采样的节流计数（resource_id → nr_throttled）：用于算窗口内节流增量
+    /// （issue #72 的归因判据需要两次采样）。
+    containers_prev_throttled: HashMap<String, u64>,
 }
 
 impl Server {
+    /// 容器级 IO 时延窗口：跑一次 blockio.latency 探针，按 cgroup_id 归因。
+    ///
+    /// 返回 (per_cgroup 维度, 宿主同窗口 p99, 说明)。探针不可用（无 ebpf feature /
+    /// 能力位缺失 / 租约占用）时如实返回说明与空维度，**不伪造**。
+    fn container_io_window(&self, secs: u32) -> (Vec<(u64, u64, u64)>, Option<u64>, serde_json::Value) {
+        match monitor_linux::ebpfprog::run_probe("blockio.latency", secs.max(1)) {
+            Ok(monitor_linux::ebpfprog::ProbeOutcome::Latency(r)) => {
+                let host_p99 = if r.count > 0 { Some(r.p99_ns) } else { None };
+                (
+                    r.per_cgroup.clone(),
+                    host_p99,
+                    serde_json::json!({
+                        "state": "ok",
+                        "window_secs": secs,
+                        "host_p99_ns": host_p99,
+                        "host_count": r.count,
+                    }),
+                )
+            }
+            Ok(monitor_linux::ebpfprog::ProbeOutcome::Count(_)) => (
+                Vec::new(),
+                None,
+                serde_json::json!({"state": "unsupported", "reason": "blockio.latency 不是延迟类探针"}),
+            ),
+            Err(e) => (
+                Vec::new(),
+                None,
+                serde_json::json!({"state": "unsupported", "reason": e.reason()}),
+            ),
+        }
+    }
+
     fn new() -> Self {
         let mut s = Self {
             current: None,
@@ -105,6 +140,7 @@ impl Server {
             remote_prev: HashMap::new(),
             probe_cache: HashMap::new(),
             probe_active: None,
+            containers_prev_throttled: HashMap::new(),
         };
         // 预热：两次 150ms 间隔的采样，让首个工具调用就返回真实 CPU 百分比
         let _ = s.sampler.sample();
@@ -573,6 +609,78 @@ impl Server {
                     "containers": containers.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
                     "evidence": evidence_json(&evs),
                     "note": note,
+                }))
+            }
+            "container_bottleneck" => {
+                // 容器级瓶颈归因（issue #72）：CPU 配额节流 / 宿主 CPU 饱和 /
+                // 内存压力 / 容器级 IO 时延；结论走 Evidence Contract。
+                if self.target(args)?.is_some() {
+                    return Err("container_bottleneck 目前仅支持本机：远端容器观测待控制面按 resource_id 提供".to_string());
+                }
+                let containers = monitor_linux::container::detect();
+                if containers.is_empty() {
+                    return Ok(json!({
+                        "state": "unsupported",
+                        "reason": "未发现容器 cgroup 目录（需 cgroup v2 且在宿主 cgroup 视图内）",
+                        "containers": 0,
+                    }));
+                }
+                // 宿主 CPU 使用率（本机采样）
+                let host_cpu_pct = self
+                    .local_usage
+                    .as_ref()
+                    .map(|c| c.value.total_percent as f64);
+                // 容器级 IO 时延：跑一次 blockio.latency 窗口（按 cgroup_id 归因）
+                let secs = args
+                    .get("secs")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.min(u64::from(u32::MAX)) as u32)
+                    .unwrap_or(3);
+                let (per_cgroup, host_io_p99, io_note) = self.container_io_window(secs);
+                let mut seq = 1u64;
+                let mut evs = Vec::new();
+                let mut items = Vec::new();
+                let mut prev_map = std::collections::HashMap::new();
+                for c in &containers {
+                    let rid = c.resource_id();
+                    let prev_throttled = self.containers_prev_throttled.get(&rid).copied();
+                    let container_io = per_cgroup
+                        .iter()
+                        .find(|(cg, _, _)| Some(*cg) == c.cgroup_id)
+                        .map(|(_, cnt, p99)| (*cnt, *p99));
+                    let att = monitor_linux::container_bottleneck::attribute(
+                        &monitor_linux::container_bottleneck::AttributionInput {
+                            container: c,
+                            prev_throttled,
+                            host_cpu_pct,
+                            host_io_p99_ns: host_io_p99,
+                            container_io,
+                        },
+                    );
+                    evs.push(monitor_linux::container_bottleneck::attribution_evidence(
+                        &att, &rid, "system-monitor", &mut seq,
+                    ));
+                    items.push(json!({
+                        "resource_id": rid,
+                        "container_name": c.identity.container_name,
+                        "runtime": c.identity.runtime.as_str(),
+                        "cgroup_path": c.cgroup_path,
+                        "attribution": monitor_linux::container_bottleneck::attribution_json(&att),
+                        "cpu_nr_throttled": c.cpu_nr_throttled,
+                        "cpu_throttled_usec": c.cpu_throttled_usec,
+                        "memory_high": c.memory_high,
+                        "memory_pressure_some": c.memory_pressure_some.map(|p| json!(p.avg10)),
+                        "container_io_p99_ns": container_io.map(|(_, p)| p),
+                    }));
+                    prev_map.insert(rid, c.cpu_nr_throttled.unwrap_or(0));
+                }
+                self.containers_prev_throttled = prev_map;
+                Ok(json!({
+                    "state": "ok",
+                    "count": containers.len(),
+                    "containers": items,
+                    "evidence": evidence_json(&evs),
+                    "io_window": io_note,
                 }))
             }
             // ---- 诊断会话（#25）----
@@ -1700,6 +1808,12 @@ fn tools() -> Vec<Value> {
             &[],
         ),
         tool(
+            "container_bottleneck",
+            "容器级瓶颈归因（本机，cgroup v2）：CPU 配额节流 / 宿主 CPU 饱和 / 内存压力 / 容器级 IO 时延，结论走证据契约（unsupported 带原因）。需两次采样才能判断节流增量；IO 时延需 ebpf feature 构建。策略级别 L2（会挂 tracepoint 采样）。",
+            json!({"secs": {"type": "integer", "minimum": 1, "description": "IO 时延窗口秒数（默认 3）"}}),
+            &[],
+        ),
+        tool(
             "ebpf_probe",
             "按需运行指定 BPF 探针（ebpf feature 构建）：kind 取自共享事件契约表（sched.runqlat / blockio.latency / blockio.error / memory.oom）。返回 state=ok（bpf-event/v1 事件 + 直方图或 top-N 明细 + artifact_ref）或 unsupported（能力位/租约/预算/字段缺失 + reason，不伪造读数）。会挂载内核 tracepoint，策略级别 L2（与 probe_attach 同级）。",
             json!({
@@ -2653,5 +2767,64 @@ mod evidence_surface_tests {
         let r3 = call(&mut s, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
         let tools = r3["result"]["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "ebpf_runqlat"));
+    }
+
+    /// #72：container_bottleneck 的策略面（readonly 拒 L2）与结论面
+    /// （ok ⇒ 每容器带归因 + 证据链可回放；unsupported ⇒ 必须给 reason）。
+    #[test]
+    fn container_bottleneck_policy_and_conclusion_face() {
+        // readonly：跑 blockio.latency 窗口要挂 tracepoint ⇒ L2（与 probe_attach 同级）
+        let mut s = Server::new();
+        let r = call(
+            &mut s,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"container_bottleneck","arguments":{}}}"#,
+        );
+        assert_eq!(r["result"]["isError"], true);
+        let v: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v["error"], "policy_denied");
+        assert_eq!(v["required_level"], "L2");
+
+        // trusted：结论面（本机可能有也可能没有容器 cgroup，两种都是合法结论）
+        let mut s2 = Server::new();
+        s2.policy = PolicyMode::Trusted;
+        let r2 = call(
+            &mut s2,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"container_bottleneck","arguments":{"secs":1}}}"#,
+        );
+        assert_eq!(
+            r2["result"]["isError"], false,
+            "ok/unsupported 都是合法结论而非错误"
+        );
+        let v2 = payload(&r2);
+        let state = v2["state"].as_str().unwrap();
+        assert!(state == "ok" || state == "unsupported", "{v2}");
+        if state == "ok" {
+            let items = v2["containers"].as_array().expect("ok 必须带容器列表");
+            assert!(!items.is_empty(), "{v2}");
+            for it in items {
+                let att = &it["attribution"];
+                assert!(att["kind"].is_string() && att["label"].is_string(), "{it}");
+                assert!(att["basis"].is_string(), "归因必须给出判据：{it}");
+                assert!(att["quality"] == "valid" || att["quality"] == "unsupported", "{it}");
+            }
+            // 结论走 Evidence Contract：证据链非空、字段齐、quality 合法
+            let evs = v2["evidence"].as_array().expect("ok 必须带证据链");
+            assert!(!evs.is_empty(), "{v2}");
+            for ev in evs {
+                assert!(ev["evidence_id"].is_string(), "{ev}");
+                assert!(ev["resource_id"].is_string(), "{ev}");
+                assert!(ev["kind"].is_string(), "{ev}");
+                let q = ev["quality"].as_str().unwrap_or("");
+                assert!(matches!(q, "valid" | "stale" | "unsupported" | "error"), "{ev}");
+            }
+        } else {
+            assert!(!v2["reason"].as_str().unwrap_or("").is_empty(), "{v2}");
+        }
+
+        // 已注册进 tools() 面（catalog / SKILL / README 同步由既有测试把关）
+        let r3 = call(&mut s, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
+        let tools = r3["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "container_bottleneck"));
     }
 }
