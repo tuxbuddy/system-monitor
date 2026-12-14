@@ -141,7 +141,17 @@ fn now_epoch() -> u64 {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    // Linux 用 /proc 判存活；macOS 等无 /proc 的平台退回 kill(pid, 0)
+    // 存在性探测（不发信号；EPERM 也算存活——权限不足同样证明进程在）。
+    // 此前所有平台都走 /proc，macOS 上恒判 stale（main 上 3 个租约用例红）。
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
 }
 
 impl LeaseState {

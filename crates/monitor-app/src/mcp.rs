@@ -2386,6 +2386,12 @@ mod tests {
 
     #[test]
     fn local_overview_smoke() {
+        // 本地采集面 Linux-only（/proc/stat、/proc/<pid>/stat）；macOS 上
+        // cores 恒空，cpu.count=0 为预期形态，smoke 用例只在 Linux 跑。
+        if !cfg!(target_os = "linux") {
+            eprintln!("skip: 本地采集面 Linux-only，非 Linux 平台不跑");
+            return;
+        }
         let mut s = Server::new();
         let r = call(
             &mut s,
