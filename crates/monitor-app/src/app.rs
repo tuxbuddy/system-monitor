@@ -763,7 +763,15 @@ impl CpuManagerApp {
         }
     }
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup_fonts(&cc.egui_ctx);
+        let font_report = setup_fonts(&cc.egui_ctx);
+        // 启动期字体诊断（stderr）：用户可自查中文字体是否加载成功
+        match &font_report.loaded {
+            Some(p) => eprintln!("system-monitor: 字体已加载（{p}）"),
+            None => eprintln!(
+                "system-monitor: {}",
+                font_report.hint.replace('\n', " ")
+            ),
+        }
         theme::apply(&cc.egui_ctx);
         let cfg = config::load();
         let (mgr, cg_error) = match CgroupManager::detect() {
@@ -845,8 +853,15 @@ impl CpuManagerApp {
             selected: None,
             confirm: None,
             nice_dialog: None,
-            status: "就绪".to_string(),
-            status_error: false,
+            // 字体加载结果如实呈现在状态栏：缺中文字体时界面中文会是方块
+            status: match &font_report.loaded {
+                Some(p) => format!("就绪（字体 {p}）"),
+                None => format!(
+                    "就绪（未找到中文字体，界面中文显示为方框）\n{}",
+                    font_report.hint
+                ),
+            },
+            status_error: font_report.loaded.is_none(),
             own_pid: std::process::id() as i32,
             paused: false,
             interval: cfg.interval,
@@ -5519,27 +5534,10 @@ fn action_btn(ui: &mut egui::Ui, label: &str, color: Color32, enabled: bool, fil
     resp.clicked()
 }
 
-fn setup_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    const CJK: &[&str] = &[
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-    ];
-    if let Some(bytes) = CJK.iter().find_map(|p| std::fs::read(p).ok()) {
-        fonts.font_data.insert("cjk".to_owned(), egui::FontData::from_owned(bytes).into());
-        fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "cjk".to_owned());
-        fonts.families.entry(egui::FontFamily::Monospace).or_default().push("cjk".to_owned());
-    }
-    const MONO: &[&str] = &[
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-    ];
-    if let Some(bytes) = MONO.iter().find_map(|p| std::fs::read(p).ok()) {
-        fonts.font_data.insert("mono".to_owned(), egui::FontData::from_owned(bytes).into());
-        fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "mono".to_owned());
-    }
-    ctx.set_fonts(fonts);
+/// 字体：egui 内嵌字体只覆盖拉丁字符 ⇒ 额外装系统中文字体（跨平台扫描，
+/// 过滤 .ttc，解析校验）。找不到时如实报告（状态栏提示 + 安装建议）。
+fn setup_fonts(ctx: &egui::Context) -> crate::fonts::CjkFontReport {
+    crate::fonts::apply(ctx)
 }
 
 fn sparkline_of(
