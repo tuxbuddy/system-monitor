@@ -39,7 +39,9 @@
         "blockio.q2g",
         "blockio.q2d",
         "blockio.d2c",
-        "blockio.io_size"
+        "blockio.io_size",
+        "kernel.hung_task",
+        "kernel.softlockup"
       ],
       "description": "事件种类；与 kind 命名表一一对应，单位固定。"
     },

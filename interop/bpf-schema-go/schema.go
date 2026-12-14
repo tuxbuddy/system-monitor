@@ -51,6 +51,8 @@ var EventKinds = []EventKind{
 	{Kind: "blockio.q2d", Unit: "microseconds", Description: "块 I/O 延迟 Q2D（进队列→下发驱动）"},
 	{Kind: "blockio.d2c", Unit: "microseconds", Description: "块 I/O 延迟 D2C（下发→完成）"},
 	{Kind: "blockio.io_size", Unit: "bytes", Description: "块 I/O 大小分布"},
+	{Kind: "kernel.hung_task", Unit: "count", Description: "内核 hungtask（任务阻塞超时）事件次数"},
+	{Kind: "kernel.softlockup", Unit: "count", Description: "内核 softlockup（软死锁）事件次数"},
 }
 
 // Error 携带稳定错误码（跨语言一致性判定用，勿随意改动）。

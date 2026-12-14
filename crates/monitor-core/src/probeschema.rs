@@ -41,7 +41,9 @@ pub struct EventKind {
 /// os-monitor 插件经 data_type=42 摄取面产出，evidence-contract §4 已登记）；
 /// blockio.q2g / q2d / d2c / io_size 对应 manage-agent#71（blockio 三段定位
 /// Q2G/Q2D/D2C 与 IO 大小分布，语义对齐华佗 blk_iotrace；io_size 是首个
-/// unit=bytes 的 kind，schema 的 unit 枚举随之扩展）。
+/// unit=bytes 的 kind，schema 的 unit 枚举随之扩展）；
+/// kernel.hung_task / kernel.softlockup 对应 manage-agent#73（内核异常事件
+/// 探针：hung_task 检测器与软死锁 watchdog 事件，逐条 value=1 计数）。
 pub const EVENT_KINDS: &[EventKind] = &[
     EventKind { kind: "sched.runqlat", unit: "nanoseconds", description: "运行队列等待延迟" },
     EventKind { kind: "blockio.latency", unit: "microseconds", description: "块 I/O 延迟" },
@@ -66,6 +68,8 @@ pub const EVENT_KINDS: &[EventKind] = &[
     EventKind { kind: "blockio.q2d", unit: "microseconds", description: "块 I/O 延迟 Q2D（进队列→下发驱动）" },
     EventKind { kind: "blockio.d2c", unit: "microseconds", description: "块 I/O 延迟 D2C（下发→完成）" },
     EventKind { kind: "blockio.io_size", unit: "bytes", description: "块 I/O 大小分布" },
+    EventKind { kind: "kernel.hung_task", unit: "count", description: "内核 hungtask（任务阻塞超时）事件次数" },
+    EventKind { kind: "kernel.softlockup", unit: "count", description: "内核 softlockup（软死锁）事件次数" },
 ];
 
 /// 契约校验失败（错误码跨语言稳定，展示文案可本地化）。
