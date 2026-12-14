@@ -11,4 +11,6 @@ pub mod tui;
 #[cfg(feature = "gui")]
 pub mod app;
 #[cfg(feature = "gui")]
+pub mod fonts;
+#[cfg(feature = "gui")]
 pub mod theme;
