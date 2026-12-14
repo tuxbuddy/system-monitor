@@ -44,6 +44,9 @@ var EventKinds = []EventKind{
 	{Kind: "irq.softirq", Unit: "microseconds", Description: "软中断耗时"},
 	{Kind: "sched.wakeup_latency", Unit: "nanoseconds", Description: "进程唤醒延迟"},
 	{Kind: "sched.migrations", Unit: "count", Description: "CPU 迁移次数"},
+	{Kind: "disk.smart", Unit: "count", Description: "磁盘 SMART 劣化计数"},
+	{Kind: "memory.edac", Unit: "count", Description: "EDAC 内存纠错计数"},
+	{Kind: "cpu.throttling", Unit: "percent", Description: "CPU 节流占比（nr_throttled/nr_periods）"},
 }
 
 // Error 携带稳定错误码（跨语言一致性判定用，勿随意改动）。
