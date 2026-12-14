@@ -265,3 +265,71 @@ artifact_ref，x-histogram-batch）：
 vfs×4、direct_reclaim、major_fault、tcp_retrans、skb_drop、migrations、irq×2；perfbuf 降级与 32 位；
 真实坏盘注入（blockio.error > 0）；带 rq 字段内核上的 blockio.latency 正向路径；
 On-CPU/Off-CPU（manage-agent#16）；远程主机探针窗口。
+
+## 11. 容器级瓶颈证据（issue #72，2026-12-14）
+
+### 11.1 问题与范围
+
+`container.rs` 读 `cpu.stat` 只取 `usage_usec`，丢掉 `nr_throttled`/`throttled_usec`；未读
+`memory.high`、`memory.pressure`；IO 只有累计字节无时延 ⇒ 容器变慢时说不清「是自己配额不够，
+还是宿主饱和 / 内存压力 / IO 慢」。范围按确认口径：**cgroup 文件级指标 + IO 时延归因（BPF 事件
+加 cgroup_id 维度）+ 结论呈现（证据 + 容器 Tab 一列）**；容器级网络指标不在本期。
+
+### 11.2 数据面
+
+- **cgroup 文件级**（`container.rs`）：`cpu.stat` 补 `nr_throttled`/`throttled_usec`；
+  `memory.high`、`memory.pressure`（some/full 的 `avg10`/`total`，`parse_pressure`）；
+  **`cgroup_id` = cgroup 目录 inode**（kernfs id，与内核 `bpf_get_current_cgroup_id()` 同源；
+  本机容器 cgroup 下没有 `cgroup.id` 文件，实测取 inode）。缺失字段走 unsupported + reason。
+- **BPF 事件**（`bpf/common.h`）：`sm_ev` 32B→**40B**，尾部加 `cgroup_id`（helper id=80，
+  5.7+ 可用；不可用时为 0，上层忽略该维度）。15 个探针 C 统一补
+  `e->cgroup_id = bpf_get_current_cgroup_id();`。这是**内部 ringbuf 格式**，不改共享契约
+  `bpf-event/v1` 的 JSON 面。
+- **聚合**（`ebpfprog/loader.rs`）：延迟类结果新增 `per_cgroup: Vec<(cgroup_id, count, p99_ns)>`
+  （事件长度 ≥40B 才读 cg 维度，旧长度安全跳过）。
+
+### 11.3 归因判定（`container_bottleneck.rs`）
+
+判定链（优先级从高到低；**某维度数据不足只记 `insufficient`，不提前返回**，避免掩盖其它结论）：
+
+1. `throttling`：窗口内 `nr_throttled` 增量 > 0 ⇒ 自身 CPU 配额节流；
+2. `host_saturation`：宿主 CPU% ≥ 85（`HOST_CPU_SATURATED_PCT`）且未节流；
+3. `memory`：`memory.high` 存在且用量 ≥ 90%（`MEM_HIGH_RATIO`），或 PSI some/full 活跃；
+4. `io_latency`：容器 p99 ≥ 3× 宿主同窗口 p99（`IO_LATENCY_RATIO`）且有事件；
+5. `none`：都不成立。
+
+结论走 Evidence Contract：`attribution_evidence()` 每容器产出证据（quality 标注，
+unsupported 必带 reason），GUI 悬停展示 basis。
+
+### 11.4 对外面
+
+- MCP `container_bottleneck {secs?=3}`（**L2**：要跑 blockio.latency 窗口挂 tracepoint，
+  与 `probe_attach` 同级；三处同步 `tools()` / `mcppolicy` / SKILL+README，工具数 35→36）；
+  本机 only，远端 target 显式拒绝；无容器 ⇒ unsupported + reason。
+- GUI 资源页容器 Tab 新增**「瓶颈」列**（hover 显示判据）；归因作业内跑 IO 窗口、
+  主线程判定（需与上次节流基线比对），每 30s 刷新一次（`container_attribution_running`
+  防重入——首版误写成 `is_none()` 守卫导致只跑一次，执行期修掉）。
+
+### 11.5 验证记录（2026-12-14，本机 rust:1.97-bookworm 容器 + 特权容器）
+
+- **全量测试**：`cargo test --workspace --no-default-features` → **319 通过 / 0 失败**
+  （含 container_bottleneck 判定链 6 项、容器字段采集 2 项、MCP 结论面 1 项）；
+- **clippy**：`-D warnings` 两档（feature-off / GUI+ebpf 构建）零告警；
+- **契约 e2e 两档全过**（bare + 宿主 cgroup 视图 `SM_EXPECT_CONTAINERS=1`，rc=0），新增断言：
+  readonly 拒 L2、trusted 结论面（ok/unsupported 合法）、每容器 kind/label/basis 不省略、
+  quality 两态、证据链字段齐、非 valid 必带 reason、io_window 说明；
+- **真机节流场景**（`docker run --cpus 0.2` 忙循环 + MCP trusted 两次采样、间隔 4s）：
+  首次 `quality=unsupported` +「需要两次采样才能判断节流增量」（不猜数）；
+  第二次 → `container.bottleneck.cpu_quota_throttled`，basis「窗口内被限速 39 次（占配额周期 53.4%）」；
+  IO 窗口能力位不足 → `io_window=unsupported + reason`（不伪造）；
+- **真机 eBPF**：`scripts/verify-ebpf-kernel.sh`（特权容器）**全 PASS**；
+  `ebpf-probe --kind sched.runqlat` 正向 `state=ok` 且 **`per_cgroup` 两个条目**
+  （root cgroup 484 事件 / 容器 cgroup 2 事件）⇒ 40B 事件的 cgroup_id 维度贯通；
+- **GUI 目检**（Xvfb 1600×1000 + Droid 中文字体 + 宿主 cgroup 视图）：
+  资源页容器 Tab 新增「瓶颈」列，节流容器显示 **CPU 配额节流**、其余显示无明显瓶颈，
+  悬停展示判据（basis）；截图 `shots/12-container-tab-round1.png`；
+- **执行期抓出并修掉的问题**：
+  1. 归因触发守卫误写 `is_none()` ⇒ 一个会话只跑一次；改 `running` 标志 + 完成时清零；
+  2. merge/reset 后 loader 的 per-cgroup 累加器与 15 个探针 C 的 `e->cgroup_id` 赋值丢失
+     （编译期 E0425 + 回读 grep 抓出）⇒ 重打并逐文件校验；
+  3. MCP 归因条目缺 `container_name`（对不上容器、也不便人读）⇒ 补齐。

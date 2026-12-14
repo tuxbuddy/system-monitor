@@ -4,6 +4,7 @@ pub mod actions;
 pub mod caps;
 pub mod cgroup;
 pub mod container;
+pub mod container_bottleneck;
 pub mod ebpf;
 pub mod ebpfprog;
 pub mod pi;

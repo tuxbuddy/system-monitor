@@ -84,6 +84,7 @@ int on_rq_complete(void *ctx) {
         return 0;
     }
     e->value = delta / 1000; /* 纳秒 → 微秒 */
+    e->cgroup_id = bpf_get_current_cgroup_id();
     if (off_dev && *off_dev)
         bpf_probe_read_kernel(&dev, sizeof(dev), (void *)ctx + *off_dev);
     if (off_pid && *off_pid)

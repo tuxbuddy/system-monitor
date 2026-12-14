@@ -81,6 +81,9 @@ pub struct RunqlatResult {
     pub duration_secs: u32,
     /// 命中 `SM_EBPF_MAX_ENTRIES` 条目预算提前收窗。
     pub budget_hit: bool,
+    /// per-cgroup 维度（#72）：(cgroup_id, 计数, p99_ns)，用于把事件归因到容器。
+    /// cgroup_id = cgroup 目录 inode（与内核 cgroup id 一致）。
+    pub per_cgroup: Vec<(u64, u64, u64)>,
     /// 直方图产物路径（artifact_ref）。
     pub artifact_ref: String,
     /// 产出且已通过契约校验的 `bpf-event/v1` 事件。
@@ -441,6 +444,12 @@ impl RunqlatResult {
             },
             "artifact_ref": self.artifact_ref,
             "p99_ns": self.p99_ns,
+            // per-cgroup 维度（#72）：供容器级归因（容器 Tab / 归因结论）
+            "per_cgroup": self
+                .per_cgroup
+                .iter()
+                .map(|(cg, c, p)| json!({"cgroup_id": cg.to_string(), "count": c, "p99_ns": p}))
+                .collect::<Vec<_>>(),
         })
     }
 }

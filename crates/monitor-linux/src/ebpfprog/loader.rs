@@ -64,6 +64,9 @@ pub(super) fn collect_latency(
     let mut count = 0u64;
     let mut out_of_range = 0u64;
     let mut budget_hit = false;
+    // per-cgroup 维度（#72）：cgroup_id → 每桶计数；事件 ≥40B 才读 cg 字段（旧长度安全跳过）
+    let mut per_cgroup_map: std::collections::HashMap<u64, [u64; BUCKET_COUNT]> =
+        std::collections::HashMap::new();
     let deadline = Instant::now() + Duration::from_secs(secs as u64);
     'window: loop {
         while let Some(item) = ring.next() {
@@ -81,6 +84,14 @@ pub(super) fn collect_latency(
                 continue; // 采样：每 rate 条取 1（p99 对均匀采样不变）
             }
             raw[bucket_index(delta)] += 1;
+            if bytes.len() >= 40 {
+                let cg = u64::from_le_bytes(bytes[32..40].try_into().unwrap_or([0; 8]));
+                if cg != 0 {
+                    per_cgroup_map
+                        .entry(cg)
+                        .or_insert_with(|| [0u64; BUCKET_COUNT])[bucket_index(delta)] += 1;
+                }
+            }
             count += 1;
             if count >= budget {
                 budget_hit = true;
@@ -98,6 +109,15 @@ pub(super) fn collect_latency(
 
     let (p99, total) = p99_ns(&raw);
     let buckets = cumulative(&raw);
+    // per-cgroup 维度（#72）：cgroup_id → (计数, p99_ns)
+    let per_cgroup: Vec<(u64, u64, u64)> = per_cgroup_map
+        .into_iter()
+        .map(|(cg, raw_cg)| {
+            let (p, c) = p99_ns(&raw_cg);
+            (cg, c, p)
+        })
+        .filter(|(_, c, _)| *c > 0)
+        .collect();
     let observed_total = observed;
     let sample_rate = rate as u32;
     let duration_secs = secs;
@@ -148,6 +168,7 @@ pub(super) fn collect_latency(
 
     Ok(RunqlatResult {
         p99_ns: p99,
+        per_cgroup,
         count: total,
         observed: observed_total,
         sample_rate,
@@ -212,7 +233,8 @@ pub(super) fn collect_count(
     'window: loop {
         while let Some(item) = ring.next() {
             let bytes: &[u8] = &item;
-            // sm_ev = value(8) + pid(4) + dev(4) + comm(16) = 32B；短包必须跳过
+            // sm_ev = value(8) + pid(4) + dev(4) + comm(16) + cgroup_id(8) = 40B（#72）；
+            // 计数键只需前 32B（comm 结束处），短于 32B 必须跳过
             if bytes.len() < 32 {
                 continue;
             }

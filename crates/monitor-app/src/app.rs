@@ -296,6 +296,12 @@ enum UiJobOutcome {
     Groups(Vec<cgroup::GroupState>),
     /// 容器列表刷新（资源页用）。
     Containers(Vec<monitor_linux::container::ContainerInfo>),
+    /// 容器级瓶颈归因（issue #72）：容器快照 + per-cgroup IO 时延维度 + 宿主 p99。
+    ContainerAttribution {
+        containers: Vec<monitor_linux::container::ContainerInfo>,
+        per_cgroup: Vec<(u64, u64, u64)>,
+        host_io_p99_ns: Option<u64>,
+    },
     /// 资源页探针窗口结果（kind + 结果 JSON）。
     ProbeWindow(String, Result<serde_json::Value, String>),
     /// 委派根发现结果（写回 remote_cg_base 缓存）。
@@ -312,6 +318,14 @@ pub struct CpuManagerApp {
     usage: Usage,
     /// 容器快照（资源页归因表 + 占比用；后台采集）。
     containers: Vec<monitor_linux::container::ContainerInfo>,
+    /// 容器级瓶颈归因结论（resource_id → (结论标签, 依据)）；issue #72。
+    container_attribution: std::collections::HashMap<String, (String, String)>,
+    /// 上次容器采样的节流计数（resource_id → nr_throttled）：算节流增量用。
+    containers_prev_throttled: std::collections::HashMap<String, u64>,
+    /// 上次归因完成时刻（决定是否需要重算）。
+    container_attribution_at: Option<std::time::Instant>,
+    /// 归因作业内是否在跑（在跑时不再重复触发，完成后清零）。
+    container_attribution_running: bool,
     /// 上次容器采样的 CPU 累计时间（resource_id → cpu_usage_usec），用于算 CPU 占比。
     containers_prev_cpu: std::collections::HashMap<String, u64>,
     /// 上次容器采样时刻（用于两次采样的时间差）。
@@ -453,6 +467,35 @@ impl CpuManagerApp {
 
     /// 资源管理器页：压力总览 / 归因表 / 深度信号面板 / 容器占比。
     fn resources_view(&mut self, ui: &mut egui::Ui) {
+        // 容器瓶颈归因（issue #72）：按需触发（首次或超过 30s），
+        // 作业内跑 IO 时延窗口，主线程做判定（需与上次节流基线比对）。
+        let due = self
+            .container_attribution_at
+            .map(|t| t.elapsed() >= Duration::from_secs(30))
+            .unwrap_or(true);
+        if due && !self.container_attribution_running {
+            self.container_attribution_running = true;
+            self.spawn_job(|| {
+                let containers = monitor_linux::container::detect();
+                // IO 时延窗口（无 ebpf feature / 能力位不足 ⇒ 空维度 + 说明在别处）
+                let (per_cgroup, host_p99) = match monitor_linux::ebpfprog::run_probe(
+                    "blockio.latency",
+                    3,
+                ) {
+                    Ok(monitor_linux::ebpfprog::ProbeOutcome::Latency(r)) => {
+                        let host = if r.count > 0 { Some(r.p99_ns) } else { None };
+                        (r.per_cgroup.clone(), host)
+                    }
+                    _ => (Vec::new(), None),
+                };
+                UiJobOutcome::ContainerAttribution {
+                    containers,
+                    per_cgroup,
+                    host_io_p99_ns: host_p99,
+                }
+            });
+        }
+
         // ---- 段 1：压力总览条（PSI + 瓶颈）----
         egui::Frame::NONE
             .fill(theme::tint(theme::TEXT_SEC, 0.08))
@@ -596,20 +639,32 @@ impl CpuManagerApp {
                         total_mem_kb,
                     );
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.monospace("资源 ID                 运行时     Pod UID                          CPU%    内存%");
+                        ui.monospace("资源 ID                 运行时     Pod UID                          CPU%    内存%   瓶颈");
                         for s in shares.iter().take(200) {
                             let cpu = match s.cpu_pct {
                                 Some(v) => format!("{v:>5.1}"),
                                 None => "  n/a".to_string(),
                             };
+                            let bottleneck = self
+                                .container_attribution
+                                .get(&s.resource_id)
+                                .map(|(label, _)| label.clone())
+                                .unwrap_or_else(|| "-".to_string());
                             ui.monospace(format!(
-                                "{:<24} {:<10} {:<32} {} {:>5.1}",
+                                "{:<24} {:<10} {:<32} {} {:>5.1}  {:<8}",
                                 truncate_chars(&s.resource_id, 24),
                                 s.runtime,
                                 truncate_chars(s.pod_uid.as_deref().unwrap_or("-"), 32),
                                 cpu,
-                                s.mem_pct
-                            ));
+                                s.mem_pct,
+                                bottleneck
+                            ))
+                            .on_hover_text(
+                                self.container_attribution
+                                    .get(&s.resource_id)
+                                    .map(|(_, basis)| basis.clone())
+                                    .unwrap_or_else(|| "尚未采集容器瓶颈归因".to_string()),
+                            );
                         }
                     });
                 }
@@ -833,6 +888,10 @@ impl CpuManagerApp {
             sampler: Sampler::new(),
             usage: Usage::default(),
             containers: Vec::new(),
+            container_attribution: std::collections::HashMap::new(),
+            containers_prev_throttled: std::collections::HashMap::new(),
+            container_attribution_at: None,
+            container_attribution_running: false,
             containers_prev_cpu: std::collections::HashMap::new(),
             containers_prev_at: None,
             psi_cpu_some10: None,
@@ -1290,6 +1349,39 @@ impl CpuManagerApp {
                 UiJobOutcome::Groups(g) => {
                     self.groups = g;
                     self.update_group_usage();
+                }
+                UiJobOutcome::ContainerAttribution {
+                    containers: c,
+                    per_cgroup,
+                    host_io_p99_ns,
+                } => {
+                    // 归因判定在主线程做（需要与上次节流基线比对）
+                    let host_cpu = self.usage.total_percent as f64;
+                    let mut atts = std::collections::HashMap::new();
+                    let mut next_prev = std::collections::HashMap::new();
+                    for ct in &c {
+                        let rid = ct.resource_id();
+                        let container_io = per_cgroup
+                            .iter()
+                            .find(|(cg, _, _)| Some(*cg) == ct.cgroup_id)
+                            .map(|(_, cnt, p99)| (*cnt, *p99));
+                        let att = monitor_linux::container_bottleneck::attribute(
+                            &monitor_linux::container_bottleneck::AttributionInput {
+                                container: ct,
+                                prev_throttled: self.containers_prev_throttled.get(&rid).copied(),
+                                host_cpu_pct: Some(host_cpu),
+                                host_io_p99_ns,
+                                container_io,
+                            },
+                        );
+                        atts.insert(rid.clone(), (att.bottleneck.label().to_string(), att.basis.clone()));
+                        next_prev.insert(rid, ct.cpu_nr_throttled.unwrap_or(0));
+                    }
+                    self.container_attribution = atts;
+                    self.containers_prev_throttled = next_prev;
+                    self.container_attribution_running = false;
+                    self.container_attribution_at = Some(std::time::Instant::now());
+                    self.containers = c;
                 }
                 UiJobOutcome::Containers(c) => {
                     // 记录上一次累计值 → 下次可算 CPU 占比（首次无 ⇒ 显示 n/a）

@@ -38,6 +38,7 @@ int on_oom_mark_init(void *ctx) {
         return 0;
     }
     e->value = 1;
+    e->cgroup_id = bpf_get_current_cgroup_id();
     if (off_pid && *off_pid)
         bpf_probe_read_kernel(&pid, sizeof(pid), (void *)ctx + *off_pid);
     e->pid = pid;

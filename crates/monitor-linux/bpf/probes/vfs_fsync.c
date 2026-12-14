@@ -75,6 +75,7 @@ int on_exit_fsync(void *ctx) {
         return 0;
     }
     e->value = delta / 1000; /* 纳秒 → 微秒 */
+    e->cgroup_id = bpf_get_current_cgroup_id();
     e->pid = tid;
     e->dev = 0;
     bpf_get_current_comm(e->comm, sizeof(e->comm));
