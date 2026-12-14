@@ -81,6 +81,16 @@
       "kind": "sched.migrations",
       "unit": "count",
       "description": "CPU 迁移次数"
+    },
+    {
+      "kind": "disk.smart",
+      "unit": "count",
+      "description": "磁盘 SMART 劣化计数"
+    },
+    {
+      "kind": "memory.edac",
+      "unit": "count",
+      "description": "EDAC 内存纠错计数"
     }
   ],
   "event_cases": [
@@ -565,6 +575,50 @@
           "pid": 77,
           "comm": "java"
         }
+      }
+    },
+    {
+      "name": "disk_smart_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "disk.smart",
+        "observed_at": "2026-12-14T00:00:00Z",
+        "value": 103,
+        "unit": "count",
+        "labels": {
+          "dev": "sda",
+          "attr": "reallocated_sector_ct",
+          "level": "warn"
+        }
+      }
+    },
+    {
+      "name": "memory_edac_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "memory.edac",
+        "observed_at": "2026-12-14T00:00:01Z",
+        "value": 1,
+        "unit": "count",
+        "labels": {
+          "mc": "mc0",
+          "ce_count": 12,
+          "ue_count": 1
+        }
+      }
+    },
+    {
+      "name": "disk_smart_wrong_unit_rejected",
+      "expect": "invalid",
+      "error_code": "unit_mismatch",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "disk.smart",
+        "observed_at": "2026-12-14T00:00:02Z",
+        "value": 1,
+        "unit": "microseconds"
       }
     }
   ],

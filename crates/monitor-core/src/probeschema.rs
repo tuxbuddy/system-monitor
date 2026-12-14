@@ -34,7 +34,9 @@ pub struct EventKind {
 }
 
 /// 共享内核观测事件命名表（首批四类 + P1 扩展：VFS/页缓存、直接内存回收、
-/// 内核丢包定位、中断/软中断/唤醒延迟，对应 manage-agent#21/#22/#23）。
+/// 内核丢包定位、中断/软中断/唤醒延迟，对应 manage-agent#21/#22/#23；
+/// 硬件健康扩展 disk.smart / memory.edac 对应 manage-agent#57–#59，
+/// 由 manage-agent 的 disk-health 插件经 data_type=42 摄取面产出）。
 pub const EVENT_KINDS: &[EventKind] = &[
     EventKind { kind: "sched.runqlat", unit: "nanoseconds", description: "运行队列等待延迟" },
     EventKind { kind: "blockio.latency", unit: "microseconds", description: "块 I/O 延迟" },
@@ -52,6 +54,8 @@ pub const EVENT_KINDS: &[EventKind] = &[
     EventKind { kind: "irq.softirq", unit: "microseconds", description: "软中断耗时" },
     EventKind { kind: "sched.wakeup_latency", unit: "nanoseconds", description: "进程唤醒延迟" },
     EventKind { kind: "sched.migrations", unit: "count", description: "CPU 迁移次数" },
+    EventKind { kind: "disk.smart", unit: "count", description: "磁盘 SMART 劣化计数" },
+    EventKind { kind: "memory.edac", unit: "count", description: "EDAC 内存纠错计数" },
 ];
 
 /// 契约校验失败（错误码跨语言稳定，展示文案可本地化）。
