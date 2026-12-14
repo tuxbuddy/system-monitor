@@ -2453,12 +2453,30 @@ impl CpuManagerApp {
     fn cpu_card(&self, ui: &mut egui::Ui, w: f32) {
         card(ui, w, 176.0, |ui| {
             let n = self.usage.core_percent.len();
-            card_title(ui, theme::CPU, "处理器", &format!("{n} 核"));
+            // 远端首次采样尚无基线（CPU% 需两次采样差值）⇒ core_percent 为空。
+            // 此时显示「采样中」而不是误导性的「0 核 / 0.0%」（不伪造数据）。
+            let ready = n > 0;
+            let title = if ready {
+                format!("{n} 核")
+            } else {
+                "采样中".to_string()
+            };
+            card_title(ui, theme::CPU, "处理器", &title);
             let frac = (self.usage.total_percent / 100.0).clamp(0.0, 1.0);
             let heat = theme::heat_color(frac);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{:.1}", self.usage.total_percent)).size(32.0).monospace().strong().color(heat))
-                    .on_hover_text("整机 CPU 使用率（各核心平均）。颜色随负载升高由灰→青→黄→红。");
+                ui.label(
+                    RichText::new(if ready {
+                        format!("{:.1}", self.usage.total_percent)
+                    } else {
+                        "—".to_string()
+                    })
+                    .size(32.0)
+                    .monospace()
+                    .strong()
+                    .color(if ready { heat } else { theme::TEXT_MUTED }),
+                )
+                .on_hover_text("整机 CPU 使用率（各核心平均）。颜色随负载升高由灰→青→黄→红。\n远端首次采样需两次差值，未就绪时显示「—」。");
                 ui.label(RichText::new("%").size(14.0).color(theme::TEXT_SEC));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if n > 0 {
