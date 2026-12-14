@@ -802,6 +802,46 @@ impl CpuManagerApp {
                                 .color(theme::TEXT_SEC),
                         );
                     }
+                    // Off-CPU 等待类与阻塞栈（#74，探针本地记录通道）
+                    if let Some(wn) = res.get("wait_ns").and_then(|v| v.as_object())
+                        && !wn.is_empty()
+                    {
+                        ui.label(
+                            RichText::new("等待类（off-cpu 纳秒）")
+                                .size(12.0)
+                                .color(theme::TEXT_SEC),
+                        );
+                        // 按契约顺序输出（JSON 对象按键排序，不能直接遍历）
+                        for name in monitor_core::waitclass::WAIT_CLASS_NAMES {
+                            if let Some(v) = wn.get(name).and_then(|x| x.as_u64()) {
+                                ui.monospace(format!("{name:<16} {v}"));
+                            }
+                        }
+                    }
+                    if let Some(stacks) = res.get("stacks").and_then(|v| v.as_array())
+                        && !stacks.is_empty()
+                    {
+                        ui.label(
+                            RichText::new(format!("阻塞栈条目：{}", stacks.len()))
+                                .size(12.0)
+                                .color(theme::TEXT_SEC),
+                        );
+                        for s in stacks.iter().take(5) {
+                            let comm = s.get("comm").and_then(|v| v.as_str()).unwrap_or("-");
+                            let wc = s.get("wait_class").and_then(|v| v.as_str()).unwrap_or("-");
+                            let st = s.get("stack").and_then(|v| v.as_str()).unwrap_or("-");
+                            ui.monospace(format!("{comm:<16} [{wc}] {st}"));
+                        }
+                    }
+                    if let Some(reason) = res.get("stack_reason").and_then(|v| v.as_str())
+                        && !reason.is_empty()
+                    {
+                        ui.label(
+                            RichText::new(format!("阻塞栈降级：{reason}"))
+                                .size(11.5)
+                                .color(theme::WARNING),
+                        );
+                    }
                 }
                 _ => {
                     let reason = res.get("reason").and_then(|v| v.as_str()).unwrap_or("");

@@ -10,3 +10,4 @@ pub mod probeschema;
 pub mod psi;
 pub mod schedstate;
 pub mod sshtarget;
+pub mod waitclass;

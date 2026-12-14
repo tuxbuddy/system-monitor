@@ -113,7 +113,10 @@ impl Server {
                     }),
                 )
             }
-            Ok(monitor_linux::ebpfprog::ProbeOutcome::Count(_)) => (
+            Ok(
+                monitor_linux::ebpfprog::ProbeOutcome::Count(_)
+                | monitor_linux::ebpfprog::ProbeOutcome::OffCpu(_),
+            ) => (
                 Vec::new(),
                 None,
                 serde_json::json!({"state": "unsupported", "reason": "blockio.latency 不是延迟类探针"}),
@@ -1858,7 +1861,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "ebpf_probe",
-            "按需运行指定 BPF 探针（ebpf feature 构建）：kind 取自共享事件契约表（sched.runqlat / blockio.latency / blockio.error / memory.oom）。返回 state=ok（bpf-event/v1 事件 + 直方图或 top-N 明细 + artifact_ref）或 unsupported（能力位/租约/预算/字段缺失 + reason，不伪造读数）。会挂载内核 tracepoint，策略级别 L2（与 probe_attach 同级）。",
+            "按需运行指定 BPF 探针（ebpf feature 构建）：kind 取自共享事件契约表与探针注册表（sched.runqlat / blockio.latency / blockio.error / memory.oom …；sched.offcpu 走探针本地记录通道，无 bpf-event）。返回 state=ok（bpf-event/v1 事件 + 直方图或 top-N 明细 + artifact_ref；sched.offcpu 返回 histogram + wait_ns/wait_count 等待类 + stacks 阻塞栈）或 unsupported（能力位/租约/预算/字段缺失 + reason，不伪造读数）。会挂载内核 tracepoint，策略级别 L2（与 probe_attach 同级）。",
             json!({
                 "kind": {"type": "string"},
                 "secs": {"type": "integer", "minimum": 1, "description": "限时窗口秒数（受 SM_EBPF_MAX_SECS 预算约束），默认 5"},

@@ -363,7 +363,7 @@ fn prog_name_for(event: &str) -> &'static str {
 }
 
 /// offsets map 的键 → 字段名（与 bpf/common.h 的 OFF_* 一致）。
-const OFFSET_KEYS: [(u32, &str); 10] = [
+const OFFSET_KEYS: [(u32, &str); 14] = [
     (0, "rq"),
     (1, "dev"),
     (2, "error"),
@@ -378,6 +378,11 @@ const OFFSET_KEYS: [(u32, &str); 10] = [
     (8, "irq"),
     // softirq 向量号（irq:softirq_* 事件的字段名是 vec，不是 irq）
     (9, "vec"),
+    // sched:sched_switch（offcpu 探针按偏移读，见 probes/offcpu.c）
+    (10, "prev_pid"),
+    (11, "prev_state"),
+    (12, "next_pid"),
+    (13, "next_comm"),
 ];
 
 /// 把解析出的字段偏移写入 BPF map（0 = 该字段不存在）。
@@ -414,4 +419,218 @@ fn read_dropped(obj: &mut aya::Ebpf) -> Result<u64, RunqlatError> {
         .try_into()
         .map_err(|e| RunqlatError::Internal(format!("dropped map: {e:?}")))?;
     Ok(arr.get(&0, 0).unwrap_or(0))
+}
+
+unsafe impl aya::Pod for super::offcpu::OffCpuCounters {}
+unsafe impl aya::Pod for super::offcpu::StartEntry {}
+
+/// 打开 offcpu 对象：加载 ELF → 取 ringbuf → 下发字段偏移与阈值 → 挂载。
+///
+/// 任一步失败返回原因串，由调用方决定是否降级到无栈变体（两个原因都如实上报）。
+fn open_offcpu(
+    elf: &[u8],
+    spec: &registry::ProbeSpec,
+    fields: &[(String, registry::FieldMap)],
+    threshold: u64,
+) -> Result<(aya::Ebpf, aya::maps::RingBuf<aya::maps::MapData>), String> {
+    let mut obj = aya::Ebpf::load(elf).map_err(|e| format!("加载 BPF ELF 失败：{e:?}"))?;
+    let ring_map = obj
+        .take_map("events")
+        .ok_or_else(|| "BPF ELF 缺 events ringbuf".to_string())?;
+    let ring: aya::maps::RingBuf<_> = ring_map
+        .try_into()
+        .map_err(|e| format!("ringbuf 初始化失败：{e:?}"))?;
+
+    apply_offsets(&mut obj, fields).map_err(|e| e.reason())?;
+
+    // 计入阈值（用户态可配；见 offcpu::threshold_ns）
+    let m = obj
+        .map_mut("config")
+        .ok_or_else(|| "BPF ELF 缺 config map".to_string())?;
+    let mut arr: aya::maps::Array<_, u64> = m
+        .try_into()
+        .map_err(|e| format!("config map：{e:?}"))?;
+    arr.set(0, threshold, 0)
+        .map_err(|e| format!("config[0] 写入失败：{e:?}"))?;
+
+    for (i, a) in spec.attaches.iter().enumerate() {
+        let event = fields
+            .get(i)
+            .map(|(e, _)| e.clone())
+            .unwrap_or_else(|| a.event.to_string());
+        let prog = prog_name_for(&event);
+        let p = obj
+            .program_mut(prog)
+            .ok_or_else(|| format!("BPF ELF 缺程序 {prog}"))?;
+        let tp: &mut aya::programs::TracePoint = p
+            .try_into()
+            .map_err(|_| format!("程序 {prog} 不是 tracepoint"))?;
+        tp.load()
+            .map_err(|e| format!("{prog} 加载失败：{e:?}"))?;
+        tp.attach(a.category, &event)
+            .map_err(|e| format!("{prog} 挂载 {}:{event} 失败：{e:?}", a.category))?;
+    }
+    Ok((obj, ring))
+}
+
+/// Off-CPU 采集（issue #74）：加载（有栈 → 无栈降级）→ 挂载 → 限时窗口读
+/// ringbuf 聚合 → 读 percpu 计数器 / 清孤儿切出 → 符号化阻塞栈 → 产物 + 结果。
+///
+/// 与其它探针的差异：**不产出 bpf-event/v1**（共享契约尚无 offcpu kind），
+/// 产出是探针本地记录（`channel: probe-local`），字段口径与 manage-agent 的
+/// offcpu.stats / offcpu.top / offcpu.stacks 对齐。
+pub(super) fn collect_offcpu(
+    spec: &registry::ProbeSpec,
+    fields: &[(String, registry::FieldMap)],
+    secs: u32,
+    limits: &ebpf::ResourceLimits,
+) -> Result<super::offcpu::OffCpuResult, RunqlatError> {
+    use super::offcpu::{
+        OffCpuResult, WindowAgg, fold_kernel_stack, parse_sample, threshold_ns,
+    };
+
+    let threshold = threshold_ns();
+    // 有栈变体失败（栈图创建 / bpf_get_stackid 被拒等）⇒ 退无栈变体，
+    // 直方图 / 等待类 / Top-K 照常，栈这一维如实标 unsupported。
+    let (mut obj, mut ring, stacks_on, stack_reason) =
+        match open_offcpu(registry::elf_bytes(spec.id), spec, fields, threshold) {
+            Ok(x) => (x.0, x.1, true, String::new()),
+            Err(primary) => {
+                let (o, r) = open_offcpu(registry::offcpu_nostack_elf_bytes(), spec, fields, threshold)
+                    .map_err(|e| {
+                        RunqlatError::Internal(format!(
+                            "offcpu 加载失败：{primary}；无栈降级变体也失败：{e}"
+                        ))
+                    })?;
+                (o, r, false, primary)
+            }
+        };
+
+    let rate = limits.sample_rate.max(1) as u64;
+    let budget = limits.max_map_entries as u64;
+    let mut agg = WindowAgg::new();
+    let mut observed = 0u64;
+    let mut budget_hit = false;
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(secs as u64);
+    'window: loop {
+        while let Some(item) = ring.next() {
+            let Some(s) = parse_sample(&item) else {
+                continue;
+            };
+            observed += 1;
+            if !(observed - 1).is_multiple_of(rate) {
+                continue; // 采样：每 rate 条取 1（与其它探针同口径）
+            }
+            agg.observe(&s);
+            if agg.count >= budget {
+                budget_hit = true;
+                break 'window;
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let window_s = started.elapsed().as_secs_f64();
+
+    let dropped = read_dropped(&mut obj)?;
+    let counters = read_offcpu_counters(&mut obj)?;
+    let orphans = drain_start_map(&mut obj)?;
+
+    // 阻塞栈符号化：内核符号表读不到 ⇒ 逐帧回退十六进制（不伪造符号）
+    let mut stacks = agg.stack_aggs();
+    let stack_total = agg.stack_agg_total();
+    if !stacks.is_empty() {
+        let syms = aya::util::kernel_symbols().unwrap_or_default();
+        let trace_map: Option<aya::maps::StackTraceMap<&mut aya::maps::MapData>> =
+            obj.map_mut("stacks").and_then(|m| m.try_into().ok());
+        for s in &mut stacks {
+            let ips = match &trace_map {
+                Some(t) => t
+                    .get(&(s.stackid as u32), 0)
+                    .map(|st| st.frames().iter().map(|f| f.ip).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            s.stack = fold_kernel_stack(&syms, &ips);
+        }
+    }
+
+    let now = monitor_core::evidence::now_rfc3339_utc();
+    let artifact_path = std::env::temp_dir().join(format!(
+        "{}-{}.json",
+        spec.kind.replace('.', "-"),
+        now.replace([':', 'T'], "").trim_end_matches('Z')
+    ));
+    let artifact_ref = artifact_path.display().to_string();
+
+    let result = OffCpuResult {
+        kind: spec.kind.to_string(),
+        duration_secs: secs,
+        window_s,
+        threshold_ms: threshold / 1_000_000,
+        sample_rate: rate as u32,
+        observed,
+        count: agg.count,
+        counted: counters.counted,
+        dropped,
+        budget_hit,
+        buckets: agg.buckets(),
+        p99_ns: agg.p99_ns(),
+        counters,
+        orphans_cleaned: orphans,
+        top: agg.top_procs(),
+        stack_truncated: stack_total.saturating_sub(stacks.len()),
+        stacks,
+        stack_captured: agg.stack_captured,
+        stack_loss: agg.stack_missing + counters.stack_err,
+        stack_quality: if stacks_on { "valid" } else { "unsupported" },
+        stack_reason,
+        per_cgroup: agg.per_cgroup(),
+        artifact_ref: artifact_ref.clone(),
+    };
+    std::fs::write(
+        &artifact_path,
+        serde_json::to_string_pretty(&result.artifact())
+            .map_err(|e| RunqlatError::Internal(format!("产物序列化失败：{e:?}")))?,
+    )
+    .map_err(|e| RunqlatError::Internal(format!("产物写入失败：{e}")))?;
+    Ok(result)
+}
+
+/// 读 offcpu 的 percpu 计数器并跨 CPU 求和。
+fn read_offcpu_counters(obj: &mut aya::Ebpf) -> Result<super::offcpu::OffCpuCounters, RunqlatError> {
+    let m = obj
+        .map_mut("counters")
+        .ok_or_else(|| RunqlatError::Internal("BPF ELF 缺 counters map".to_string()))?;
+    let arr: aya::maps::PerCpuArray<_, super::offcpu::OffCpuCounters> = m
+        .try_into()
+        .map_err(|e| RunqlatError::Internal(format!("counters map: {e:?}")))?;
+    let vals = arr
+        .get(&0, 0)
+        .map_err(|e| RunqlatError::Internal(format!("counters 读取失败：{e:?}")))?;
+    let mut out = super::offcpu::OffCpuCounters::default();
+    for v in vals.iter() {
+        out.accumulate(v);
+    }
+    Ok(out)
+}
+
+/// 收窗清扫 `start` map：返回未配对的切出快照数（含仍在阻塞中的任务；
+/// 随对象卸载一并回收，避免 pid 复用造成跨窗口错配），并尽力删除这些项。
+fn drain_start_map(obj: &mut aya::Ebpf) -> Result<u64, RunqlatError> {
+    let m = obj
+        .map_mut("start")
+        .ok_or_else(|| RunqlatError::Internal("BPF ELF 缺 start map".to_string()))?;
+    let mut map: aya::maps::HashMap<&mut aya::maps::MapData, u32, super::offcpu::StartEntry> = m
+        .try_into()
+        .map_err(|e| RunqlatError::Internal(format!("start map: {e:?}")))?;
+    let keys: Vec<u32> = map.keys().filter_map(|k| k.ok()).collect();
+    let n = keys.len() as u64;
+    for k in &keys {
+        let _ = map.remove(k);
+    }
+    Ok(n)
 }

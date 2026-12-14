@@ -80,7 +80,7 @@ system-monitor mcp --mcp-policy=trusted    # 全放行（仅限受控环境）
 | `probe_poll` | 读取命中计数与最近调用 | `host?`（省略沿用活动探针主机） |
 | `probe_detach` | 卸载探针 | `host?`（省略沿用活动探针主机） |
 | `ebpf_runqlat` | 按需 sched.runqlat eBPF 探针（真实 BPF 加载、限时窗口；L2，需 ebpf feature 构建；unsupported 时给 reason） | `secs?` |
-| `ebpf_probe` | 按 kind 运行指定 BPF 探针（kind 取自共享事件契约表；L2，需 ebpf feature 构建） | `kind`、`secs?` |
+| `ebpf_probe` | 按 kind 运行指定 BPF 探针（kind 取自共享事件契约表与探针注册表；`sched.offcpu` 走探针本地记录通道，产出 histogram + 等待类 + 阻塞栈，无 bpf-event；L2，需 ebpf feature 构建） | `kind`、`secs?` |
 
 ### 容器与 Pod（L0）
 

@@ -59,7 +59,8 @@ fn print_help() {
          ebpf-runqlat       按需运行 sched.runqlat eBPF 探针 [--secs N]（需 --features ebpf\n\
                             构建；输出单行 JSON：state=ok|unsupported|error）\n\
          ebpf-probe         按 kind 运行 BPF 探针 --kind <k> [--secs N]（kind 取自共享\n\
-                            事件契约表；需 --features ebpf 构建）\n\
+                            事件契约表；sched.offcpu 走探针本地记录通道；需 --features ebpf\n\
+                            构建）\n\
          -h, --help         显示本帮助\n\
          \n\
          图形版需要桌面会话（Wayland/X11）；本编译{}图形界面。\n\
@@ -123,7 +124,9 @@ fn ebpf_runqlat(argv: &[String]) {
 /// 按 kind 运行探针：system-monitor ebpf-probe --kind <k> [--secs N]
 ///
 /// kind 取自共享事件契约表（sched.runqlat / blockio.latency / blockio.error /
-/// memory.oom …）；unsupported 是合法结论（退出码 0），内部失败退出码 1。
+/// memory.oom …）与探针注册表；`sched.offcpu` 是例外——它产出探针本地记录
+/// （`channel: probe-local`，bpf-event/v1 尚无 offcpu kind）。unsupported 是
+/// 合法结论（退出码 0），内部失败退出码 1。
 fn ebpf_probe(argv: &[String]) {
     let mut kind = String::new();
     let mut secs: u32 = 5;
@@ -148,7 +151,9 @@ fn ebpf_probe(argv: &[String]) {
                 println!(
                     "用法：system-monitor ebpf-probe --kind <kind> [--secs N]\n\
                      kind 取自共享事件契约表（如 sched.runqlat / blockio.latency /\n\
-                     blockio.error / memory.oom）；输出单行 JSON"
+                     blockio.error / memory.oom）；sched.offcpu 走探针本地记录通道\n\
+                     （histogram + wait_ns/wait_count + stacks，无 bpf-event）；\n\
+                     输出单行 JSON"
                 );
                 return;
             }

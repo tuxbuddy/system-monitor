@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{ebpf, probelease};
 
+pub mod offcpu;
 pub mod registry;
 
 /// 直方图分桶数：桶 i 覆盖 [2^i, 2^(i+1)-1] ns，`le_i = 2^(i+1)-1`（i ≤ 62）。
@@ -229,6 +230,10 @@ pub fn run_probe(kind: &str, secs: u32) -> Result<ProbeOutcome, RunqlatError> {
             let r = collect_count(spec, &fields, secs, &limits)?;
             Ok(ProbeOutcome::Count(r))
         }
+        registry::Carrier::OffCpu => {
+            let r = collect_offcpu(spec, &fields, secs, &limits)?;
+            Ok(ProbeOutcome::OffCpu(Box::new(r)))
+        }
     }
 }
 
@@ -324,6 +329,9 @@ pub fn run_runqlat(secs: u32) -> Result<RunqlatResult, RunqlatError> {
         ProbeOutcome::Count(_) => Err(RunqlatError::Internal(
             "sched.runqlat 的承载类型不是延迟类".to_string(),
         )),
+        ProbeOutcome::OffCpu(_) => Err(RunqlatError::Internal(
+            "sched.runqlat 的承载类型不是延迟类".to_string(),
+        )),
     }
 }
 
@@ -382,6 +390,10 @@ impl CountResult {
 pub enum ProbeOutcome {
     Latency(RunqlatResult),
     Count(CountResult),
+    /// Off-CPU 阻塞类（issue #74）：直方图 + 等待类 + 阻塞栈，
+    /// 走**探针本地记录**通道（`channel: probe-local`，无 bpf-event）。
+    /// `Box` 是为了不把枚举撑到数百字节（clippy::large_enum_variant）。
+    OffCpu(Box<offcpu::OffCpuResult>),
 }
 
 impl ProbeOutcome {
@@ -389,6 +401,7 @@ impl ProbeOutcome {
         match self {
             ProbeOutcome::Latency(r) => r.to_json(),
             ProbeOutcome::Count(r) => r.to_json(),
+            ProbeOutcome::OffCpu(r) => r.to_json(),
         }
     }
 }
@@ -433,6 +446,29 @@ fn collect_count(
     _secs: u32,
     _limits: &ebpf::ResourceLimits,
 ) -> Result<CountResult, RunqlatError> {
+    Err(RunqlatError::Unsupported(
+        "本构建未启用 ebpf feature（用 --features ebpf 重新构建后可用真实 BPF 加载路径）"
+            .to_string(),
+    ))
+}
+
+#[cfg(feature = "ebpf")]
+fn collect_offcpu(
+    spec: &registry::ProbeSpec,
+    fields: &[(String, registry::FieldMap)],
+    secs: u32,
+    limits: &ebpf::ResourceLimits,
+) -> Result<offcpu::OffCpuResult, RunqlatError> {
+    loader::collect_offcpu(spec, fields, secs, limits)
+}
+
+#[cfg(not(feature = "ebpf"))]
+fn collect_offcpu(
+    _spec: &registry::ProbeSpec,
+    _fields: &[(String, registry::FieldMap)],
+    _secs: u32,
+    _limits: &ebpf::ResourceLimits,
+) -> Result<offcpu::OffCpuResult, RunqlatError> {
     Err(RunqlatError::Unsupported(
         "本构建未启用 ebpf feature（用 --features ebpf 重新构建后可用真实 BPF 加载路径）"
             .to_string(),
@@ -580,6 +616,63 @@ mod tests {
         // vmstat 来源不挂 tracepoint ⇒ 无字段要求
         assert!(s.attaches.is_empty());
         assert!(s.requires.is_empty());
+    }
+
+    #[test]
+    fn offcpu_gate_never_forges_a_reading() {
+        // 门禁顺序与其它探针一致：本构建无 ebpf feature / 无 tracefs / 无能力位
+        // 时必须给 unsupported + 原因；只有全绿的真实 BPF 路径才可能 Ok。
+        // 关键口径：失败路径绝不返回「看起来像成功」的读数。
+        match run_probe("sched.offcpu", 1) {
+            Ok(ProbeOutcome::OffCpu(r)) => {
+                assert_eq!(r.kind, "sched.offcpu");
+                assert_eq!(r.to_json()["channel"], "probe-local");
+            }
+            Ok(other) => panic!("offcpu 不该产出其它承载：{other:?}"),
+            Err(e) => {
+                assert!(
+                    e.is_unsupported() || matches!(e, RunqlatError::Internal(_)),
+                    "失败必须结构化：{:?}",
+                    e
+                );
+                assert!(!e.reason().trim().is_empty(), "失败必须带原因");
+            }
+        }
+    }
+
+    #[test]
+    fn offcpu_result_declares_probe_local_channel() {
+        // 通道口径（#74）：offcpu 不产出 bpf-event/v1（共享契约尚无 offcpu kind）
+        let r = offcpu::OffCpuResult {
+            kind: "sched.offcpu".to_string(),
+            duration_secs: 1,
+            window_s: 1.0,
+            threshold_ms: 10,
+            sample_rate: 1,
+            observed: 0,
+            count: 0,
+            counted: 0,
+            dropped: 0,
+            budget_hit: false,
+            buckets: Vec::new(),
+            p99_ns: 0,
+            counters: offcpu::OffCpuCounters::default(),
+            orphans_cleaned: 0,
+            top: Vec::new(),
+            stacks: Vec::new(),
+            stack_truncated: 0,
+            stack_captured: 0,
+            stack_loss: 0,
+            stack_quality: "unsupported",
+            stack_reason: "本构建未启用 ebpf feature".into(),
+            per_cgroup: Vec::new(),
+            artifact_ref: String::new(),
+        };
+        let j = r.to_json();
+        assert_eq!(j["channel"], "probe-local");
+        assert!(j.get("event").is_none(), "不得伪造 bpf-event/v1 事件");
+        assert_eq!(j["state"], "ok");
+        assert_eq!(j["stack_quality"], "unsupported");
     }
 
     #[test]

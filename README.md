@@ -75,12 +75,15 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
 - 探针（本机 / 远端）：`probe_status`、`probe_search`、`probe_attach`、`probe_poll`、`probe_detach`（均支持 `host`）；
   `ebpf_runqlat`（本机，L2，需 `ebpf` feature 构建）按需运行真实 BPF 的 sched.runqlat 窗口；
   `ebpf_probe`（本机，L2）按 kind 运行任一已实现探针（CLI 同款：`system-monitor ebpf-probe --kind <k>`）；
-  已实现 kind（16 个）：延迟类 `sched.runqlat`、`sched.wakeup_latency`、
+  已实现 kind（17 个）：延迟类 `sched.runqlat`、`sched.wakeup_latency`、
   `vfs.read/write/open/fsync`、`blockio.latency`（rq 指针配对）、`memory.direct_reclaim`、
   `irq.hardirq` / `irq.softirq`（按 (CPU,irq)/(CPU,vec) 精确配对，防嵌套串扰）；
   计数类 `blockio.error`、`memory.oom`（top-N 明细）、`memory.major_fault`
   （内核无区分 major/minor 的 tracepoint ⇒ 走 `/proc/vmstat` 权威计数增量并标注来源）、
-  `net.tcp_retrans`、`net.skb_drop`、`sched.migrations`——
+  `net.tcp_retrans`、`net.skb_drop`、`sched.migrations`；
+  Off-CPU 阻塞类 `sched.offcpu`（sched_switch 配对 + 等待类分级 + 内核阻塞栈，
+  **走探针本地记录通道** `channel=probe-local`——`bpf-event/v1` 尚无 offcpu kind，
+  与 manage-agent 的 offcpu 输出边界一致，不伪造契约事件）——
   kind 清单以 `monitor_linux::ebpfprog::registry` 为单一真相，CLI / MCP / 资源页三面同源
 - 诊断会话：`diag_start`、`diag_add_evidence`、`diag_submit_plan`、`diag_approve`、
   `diag_execute`、`diag_verify`、`diag_status`、`diag_evidence_list`、`diag_abort`

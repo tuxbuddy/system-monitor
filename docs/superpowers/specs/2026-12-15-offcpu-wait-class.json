@@ -1,0 +1,72 @@
+{
+  "schema": "offcpu-wait-class/v1",
+  "title": "Off-CPU 等待类分级契约（system-monitor 与 manage-agent 共享口径）",
+  "description": "sched_switch 切出样本按 prev_state 位分级的等待类命名表与判定顺序。本文件是两仓 wait_class 口径的对照基准：Rust（crates/monitor-core/src/waitclass.rs）与 Go（interop/bpf-schema-go/waitclass.go）各持一份实现，跑同一份 cases；manage-agent 侧的权威实现见 mirror 段所列路径（其 TestWaitClassName 为同口径单测）。分级只回答「任务以哪种可中断性睡眠」，绝不臆造具体等待原因（锁 vs 磁盘 IO 在 prev_state 层不可分）。",
+  "mirror": {
+    "repo": "tuxbuddy/manage-agent",
+    "bpf_constants": "plugins/ebpf-sensor/internal/probes/offcpu/bpf/offcpu_kern.c（WAIT_* / classify_wait / SENSOR_TASK_*）",
+    "userspace_table": "plugins/ebpf-sensor/internal/probes/offcpu/offcpu.go（waitClassNames / waitClassName）",
+    "test": "plugins/ebpf-sensor/internal/probes/offcpu/offcpu_test.go（TestWaitClassName）",
+    "output_records": "offcpu.stats（wait_ns/wait_count）、offcpu.top、offcpu.stacks（wait_class/wait_class_id）"
+  },
+  "classes": [
+    { "id": 0, "name": "unclassified", "description": "未分类；越界回退值，不臆造" },
+    { "id": 1, "name": "interruptible", "description": "TASK_INTERRUPTIBLE：可中断睡眠（超时 / 可中断锁）" },
+    { "id": 2, "name": "uninterruptible", "description": "TASK_UNINTERRUPTIBLE：不可中断（磁盘 IO 或内核锁，此层不可分）" },
+    { "id": 3, "name": "killable", "description": "TASK_KILLABLE = WAKEKILL|UNINTERRUPTIBLE（可被致命信号唤醒）" },
+    { "id": 4, "name": "frozen", "description": "TASK_FROZEN：cgroup 冻结" },
+    { "id": 5, "name": "stopped", "description": "STOPPED / TRACED / PARKED" },
+    { "id": 6, "name": "other", "description": "其余状态（退出态等）" }
+  ],
+  "state_bits": {
+    "interruptible": "0x0001",
+    "uninterruptible": "0x0002",
+    "stopped": "0x0004",
+    "traced": "0x0008",
+    "parked": "0x0040",
+    "wakekill": "0x0100",
+    "frozen": "0x8000"
+  },
+  "classify_order": [
+    "frozen 位（0x8000）→ frozen",
+    "interruptible 位（0x0001）→ interruptible",
+    "uninterruptible 位（0x0002）：置 wakekill → killable，否则 uninterruptible",
+    "stopped|traced|parked（0x0004|0x0008|0x0040）→ stopped",
+    "其余 → other"
+  ],
+  "entry_rules": [
+    "prev_state == 0 表示被抢占（任务仍可运行）⇒ 不计入 off-cpu，排队延迟归 runqlat",
+    "prev_state != 0 才记切出时刻、抓阻塞栈并按上表分级",
+    "越界 / 未知 id 在用户态一律回退 unclassified（waitClassName 口径），不臆造"
+  ],
+  "cases": [
+    { "name": "preempted_not_counted", "prev_state": 0, "counted": false },
+    { "name": "interruptible", "prev_state": 1, "counted": true, "class_id": 1 },
+    { "name": "uninterruptible", "prev_state": 2, "counted": true, "class_id": 2 },
+    { "name": "interruptible_wins_over_uninterruptible", "prev_state": 3, "counted": true, "class_id": 1 },
+    { "name": "stopped", "prev_state": 4, "counted": true, "class_id": 5 },
+    { "name": "traced", "prev_state": 8, "counted": true, "class_id": 5 },
+    { "name": "parked", "prev_state": 64, "counted": true, "class_id": 5 },
+    { "name": "killable", "prev_state": 258, "counted": true, "class_id": 3 },
+    { "name": "interruptible_wins_over_killable", "prev_state": 259, "counted": true, "class_id": 1 },
+    { "name": "frozen", "prev_state": 32768, "counted": true, "class_id": 4 },
+    { "name": "frozen_wins_over_uninterruptible", "prev_state": 32770, "counted": true, "class_id": 4 },
+    { "name": "exit_state_falls_to_other", "prev_state": 16, "counted": true, "class_id": 6 }
+  ],
+  "name_cases": [
+    { "id": 0, "name": "unclassified" },
+    { "id": 1, "name": "interruptible" },
+    { "id": 2, "name": "uninterruptible" },
+    { "id": 3, "name": "killable" },
+    { "id": 4, "name": "frozen" },
+    { "id": 5, "name": "stopped" },
+    { "id": 6, "name": "other" },
+    { "id": 7, "name": "unclassified" },
+    { "id": 99, "name": "unclassified" }
+  ],
+  "honesty": [
+    "prev_state 层级无法区分「锁等待 vs 磁盘 IO」——二者同为 uninterruptible/killable",
+    "direct-reclaim 归因需与 reclaim 探针同窗口记录对照，本层绝不臆造具体原因",
+    "本契约不新增 bpf-event/v1 kind：offcpu 产出走探针本地记录（对齐 manage-agent offcpu 的输出边界）"
+  ]
+}

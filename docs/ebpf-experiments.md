@@ -54,6 +54,22 @@
 | `sched.migrations` | 计数类 | sched:sched_migrate_task | 任务跨 CPU 迁移次数 |
 | `irq.hardirq` | 延迟类 | irq:irq_handler_entry/_exit | 硬中断耗时；**配对键 = (CPU, irq 号)** ⇒ 同 IRQ 跨 CPU 并发不串扰、同 CPU 不同 IRQ 嵌套不串扰（manage-agent#48 的正确性要求） |
 | `irq.softirq` | 延迟类 | irq:softirq_entry/_exit | 软中断耗时；**配对键 = (CPU, vec)**（对账：`/proc/softirqs` 增量） |
+| `sched.offcpu` | Off-CPU 阻塞类（直方图 + 等待类 + 阻塞栈） | sched:sched_switch | Off-CPU 阻塞时长；`prev_state != 0` 才计（被抢占归 runqlat），等待类分级与内核阻塞栈见下（system-monitor#74，语义对齐 manage-agent#16） |
+
+- **`sched.offcpu` 走探针本地记录通道**：产出 `histogram` / `wait_ns` / `wait_count` /
+  `top` / `stacks`（`channel: probe-local`），**不产出 `bpf-event/v1` 事件**——共享契约
+  尚无 offcpu kind，manage-agent 的 offcpu 同样只发 `offcpu.stats` / `offcpu.top` /
+  `offcpu.stacks` 本地记录（其包注释「输出边界」）；要加 kind 必须走两侧契约轮
+  （schema / vectors / `EVENT_KINDS` / `schema.go` 并同步 manage-agent、manage-service）。
+- **等待类口径两仓一致**：分级表与 `prev_state` 判定顺序写在
+  `docs/superpowers/specs/2026-12-15-offcpu-wait-class.json`，Rust
+  （`monitor_core::waitclass`）与 Go（`interop/bpf-schema-go/waitclass.go`）跑同一份
+  cases；manage-agent 侧权威实现与同口径单测见该文件 `mirror` 段。
+  诚实边界：`prev_state` 层级**分不出「锁等待 vs 磁盘 IO」**，也不识别具体锁，
+  direct-reclaim 归因需与 reclaim 探针同窗口对照，本层绝不臆造等待原因。
+- **阈值以下的快速切换零事件量**：默认 10ms（`SM_EBPF_OFFCPU_THRESHOLD_MS`）以下的
+  切换只进 `wait_ns`/`wait_count`，不进直方图 / Top-K / 阻塞栈；栈图不可用时
+  自动降级无栈变体（`stack_quality=unsupported` + 原因，不伪造栈内容）。
 
 - **blockio 配对键 = request 指针（rq）**，禁用 (dev, sector)：并发同扇区 / 拆分合并 /
   部分完成都会让 (dev,sector) 错配（manage-agent#46 的 P0 正确性问题）。
@@ -70,6 +86,7 @@
 | SM_EBPF_MAX_ENTRIES | 16384 | 每场景 map 条目上限 |
 | SM_EBPF_MAX_SECS | 300 | 单会话最长秒数 |
 | SM_EBPF_SAMPLE_RATE | 1 | 每 N 次事件采样 1 条 |
+| SM_EBPF_OFFCPU_THRESHOLD_MS | 10 | offcpu 计入阈值（毫秒）：低于它的快速切换不进直方图 / Top-K / 阻塞栈 |
 
 ## 三个首批场景的可复现实验
 

@@ -20,7 +20,8 @@
  11. MCP 面（#61）：readonly 下 ebpf_runqlat 被策略拒绝（L2，与 probe_attach 同级）；
      trusted 下返回 state=unsupported + reason（能力位门禁，不伪造读数）。
  12. 探针家族（#61/P1）：已实现 kind 枚举、未知 kind 拒绝、unsupported 口径、
-     延迟类（histogram）与计数类（counts）两种承载形状。
+     延迟类（histogram）与计数类（counts）两种承载形状，以及 sched.offcpu 的
+     探针本地记录通道（channel=probe-local，无 bpf-event，#74）。
 """
 
 import json
@@ -307,12 +308,12 @@ def main():
         check("readonly 下 container_bottleneck 被策略拒绝（L2）",
               bnd_err and "policy_denied" in bntxt and "L2" in bntxt, bntxt[:300])
 
-        # ---- 探针家族（#61/P1）：kind 枚举 + 未知 kind 拒绝 + 两类产出形状 ----
+        # ---- 探针家族（#61/P1）：kind 枚举 + 未知 kind 拒绝 + 产出形状 ----
         known = ["sched.runqlat", "sched.wakeup_latency", "vfs.read", "vfs.write",
                  "vfs.open", "vfs.fsync", "memory.direct_reclaim", "memory.major_fault",
                  "blockio.latency", "blockio.error", "memory.oom",
                  "net.tcp_retrans", "net.skb_drop", "sched.migrations",
-                 "irq.hardirq", "irq.softirq"]
+                 "irq.hardirq", "irq.softirq", "sched.offcpu"]
         for k in known:
             rr = subprocess.run([BIN, "ebpf-probe", "--kind", k, "--secs", "1"],
                                 capture_output=True, text=True, timeout=120)
@@ -323,6 +324,23 @@ def main():
             if payload.get("state") == "unsupported":
                 check(f"kind {k} unsupported 带 reason",
                       bool(str(payload.get("reason") or "").strip()), str(payload)[:200])
+            elif k == "sched.offcpu":
+                # #74 通道口径：offcpu 走探针本地记录（bpf-event/v1 尚无 offcpu kind，
+                # 与 manage-agent 的 offcpu 输出边界一致），不得伪造契约事件。
+                check("sched.offcpu 走探针本地记录通道（无 bpf-event）",
+                      payload.get("channel") == "probe-local" and "event" not in payload,
+                      str(payload)[:200])
+                check("sched.offcpu 产出等待类（键名在契约表内）",
+                      isinstance(payload.get("wait_ns"), dict)
+                      and set(payload.get("wait_ns", {})) <= {
+                          "unclassified", "interruptible", "uninterruptible",
+                          "killable", "frozen", "stopped", "other"},
+                      str(payload.get("wait_ns"))[:200])
+                check("sched.offcpu 产出直方图与阻塞栈质量标注",
+                      isinstance(payload.get("histogram", {}).get("buckets"), list)
+                      and payload.get("stack_quality") in ("valid", "unsupported")
+                      and isinstance(payload.get("stacks"), list),
+                      str(payload)[:200])
             else:
                 ev = payload.get("event", {})
                 check(f"kind {k} 事件过契约形状",

@@ -81,6 +81,16 @@ tracefs probe-helper）时的口径。**这是两侧的约定，不是单方面�
   `monitor_linux::ebpfprog::registry::SPECS` 为**单一真相**，CLI / MCP / 资源页三面同源；
   本仓的 blockio 用 **rq 指针配对**（禁用 (dev,sector)，见 manage-agent#46），
   该内核无 `rq` 字段时按 unsupported 降级，**不产出可能错配的读数**。
+- **唯一例外：`sched.offcpu`（issue #74）走探针本地记录通道**——`bpf-event/v1`
+  尚无 offcpu kind，manage-agent 的 offcpu 同样只发 `offcpu.stats` / `offcpu.top` /
+  `offcpu.stacks` 本地记录（其包注释「输出边界」）。本探针产出
+  `histogram` / `wait_ns` / `wait_count` / `top` / `stacks` 并显式带
+  `channel: probe-local`，**不伪造契约事件**；日后若要加 kind，必须走
+  `#19` 四文件轮（schema / vectors / `EVENT_KINDS` / `schema.go`）并同步两侧。
+- **等待类（wait_class）两仓同口径**：命名表、`prev_state` 位与判定顺序、
+  对照 cases 固化在 `docs/superpowers/specs/2026-12-15-offcpu-wait-class.json`
+  （Rust `monitor_core::waitclass` 与 Go `interop/bpf-schema-go/waitclass.go` 同跑；
+  manage-agent 侧镜像路径见该文件 `mirror` 段）。
 - 直方图桶定义共享：`buckets[]` 的 `le` 严格升序、`count` 为累计值且不回退。
 - **直方图批次承载方式（manage-agent#19 第 3 条的书面结论）**：延迟类批次以
   「单值代表 + 产物引用」承载 —— `value` = 代表分位（**p99**，桶上界近似，保守不夸大），

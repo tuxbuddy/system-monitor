@@ -9,11 +9,18 @@
 
 use std::path::Path;
 
-/// 承载方式：延迟类（直方图 + p99）/ 计数类（总数 + top-N 明细）。
+/// 承载方式：延迟类（直方图 + p99）/ 计数类（总数 + top-N 明细）/
+/// Off-CPU 阻塞类（直方图 + 等待类分级 + 阻塞栈）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Carrier {
     Latency,
     Count,
+    /// Off-CPU 阻塞类（issue #74）：产出 = off-cpu 直方图 + wait_ns/wait_count
+    /// 等待类累计 + 进程 Top-K + 阻塞栈（folded），**走探针本地记录通道**
+    /// （`channel: probe-local`），不产出 `bpf-event/v1` 事件——共享契约尚无
+    /// offcpu kind，manage-agent 的 offcpu 同样只发 offcpu.stats/top/stacks
+    /// 本地记录；要加 kind 必须走两侧契约轮，本探针不越权。
+    OffCpu,
 }
 
 /// 数据来源：真实 BPF 程序 / 内核计数接口。
@@ -71,6 +78,7 @@ pub enum ProbeId {
     SchedMigrations,
     IrqHardirq,
     IrqSoftirq,
+    OffCpu,
 }
 
 /// 一个 kind 的完整描述。
@@ -410,6 +418,26 @@ pub const SPECS: &[ProbeSpec] = &[ProbeSpec {
     requires: &["pid"],
     source: ProbeSource::Bpf,
     vmstat_field: None,
+}, ProbeSpec {
+    // Off-CPU 阻塞分析（issue #74，对齐 manage-agent#16 的 offcpu 语义）：
+    // sched_switch 配对 + prev_state 等待类分级 + 切出时内核阻塞栈。
+    // 承载 = OffCpu：产出走探针本地记录（bpf-event/v1 尚无 offcpu kind，
+    // 见 Carrier::OffCpu 说明），不参与共享 kind 表。
+    kind: "sched.offcpu",
+    carrier: Carrier::OffCpu,
+    unit: "nanoseconds",
+    id: ProbeId::OffCpu,
+    attaches: &[Attach {
+        category: "sched",
+        event: "sched_switch",
+        alt_event: None,
+    }],
+    precondition: None,
+    // 配对键与等待类都来自 sched_switch 自身字段；prev_state 按 64 位 long 读，
+    // 缺任一字段（异形内核 / 回移端口）⇒ 降级 unsupported，不产出错配读数。
+    requires: &["prev_pid", "prev_state", "next_pid", "next_comm"],
+    source: ProbeSource::Bpf,
+    vmstat_field: None,
 }];
 
 pub fn specs() -> &'static [ProbeSpec] {
@@ -474,7 +502,19 @@ pub fn elf_bytes(id: ProbeId) -> &'static [u8] {
         ProbeId::IrqSoftirq => {
             include_bytes!(concat!(env!("OUT_DIR"), "/probes/irq_softirq.o"))
         }
+        ProbeId::OffCpu => {
+            include_bytes!(concat!(env!("OUT_DIR"), "/probes/offcpu.o"))
+        }
     }
+}
+
+/// Off-CPU 探针的**无栈降级变体** ELF（`SENSOR_NO_STACKS` 编译）。
+///
+/// 内核栈图 / `bpf_get_stackid` 不可用时加载它：直方图 / 等待类 / Top-K 照常，
+/// `stackid` 恒为 -1 ⇒ 用户态标 `stack_quality=unsupported`（不伪造栈内容）。
+#[cfg(feature = "ebpf")]
+pub fn offcpu_nostack_elf_bytes() -> &'static [u8] {
+    include_bytes!(concat!(env!("OUT_DIR"), "/probes/offcpu_nostack.o"))
 }
 
 /// 解析 tracefs 的 format 文件 → 字段名 → 偏移。
@@ -777,6 +817,72 @@ mod tests {
         assert_eq!(o.unit, "count");
         // oom 事件跨内核改名：候选必须带上 mark_victim
         assert_eq!(o.attaches[0].alt_event, Some("mark_victim"));
+    }
+
+    #[test]
+    fn offcpu_kind_registered() {
+        let s = spec_for("sched.offcpu").expect("sched.offcpu 应已注册（#74）");
+        assert_eq!(s.carrier, Carrier::OffCpu);
+        assert_eq!(s.unit, "nanoseconds");
+        assert_eq!(s.id, ProbeId::OffCpu);
+        assert_eq!(s.attaches.len(), 1, "offcpu 只挂 sched:sched_switch");
+        assert_eq!(s.attaches[0].category, "sched");
+        assert_eq!(s.attaches[0].event, "sched_switch");
+        // 配对键与等待类都来自 sched_switch 自身字段
+        assert_eq!(
+            s.requires,
+            &["prev_pid", "prev_state", "next_pid", "next_comm"]
+        );
+        assert!(s.precondition.is_none());
+        assert_eq!(s.source, ProbeSource::Bpf);
+        assert_eq!(s.vmstat_field, None);
+        // 产出通道（#74 的选择）：bpf-event/v1 尚无 offcpu kind ⇒ 走探针本地记录，
+        // 不伪造契约事件（与 manage-agent offcpu 的输出边界一致）。
+        // 若要并入共享契约，必须走四文件轮（schema / vectors / EVENT_KINDS /
+        // schema.go）并同步 manage-agent 与 manage-service，再改本断言。
+        assert!(
+            monitor_core::probeschema::kind_of(s.kind).is_none(),
+            "sched.offcpu 当前必须走探针本地记录通道；加 kind 须走契约轮"
+        );
+    }
+
+    #[test]
+    fn offcpu_requires_fields_resolvable_from_tracefs_format() {
+        let dir = std::env::temp_dir().join(format!("sm-reg-offcpu-{}", std::process::id()));
+        let ev = dir.join("events/sched/sched_switch");
+        std::fs::create_dir_all(&ev).unwrap();
+        // 真实 format 行形态（64 位内核：prev_state 是 long@32）
+        std::fs::write(
+            ev.join("format"),
+            "field:char prev_comm[16];\toffset:8;\tsize:16;\tsigned:0;\n\
+             field:pid_t prev_pid;\toffset:24;\tsize:4;\tsigned:1;\n\
+             field:int prev_prio;\toffset:28;\tsize:4;\tsigned:1;\n\
+             field:long prev_state;\toffset:32;\tsize:8;\tsigned:1;\n\
+             field:char next_comm[16];\toffset:40;\tsize:16;\tsigned:0;\n\
+             field:pid_t next_pid;\toffset:56;\tsize:4;\tsigned:1;\n\
+             field:int next_prio;\toffset:60;\tsize:4;\tsigned:1;\n",
+        )
+        .unwrap();
+        let spec = spec_for("sched.offcpu").expect("应已注册");
+        let fields = resolve_fields(&dir, spec).expect("字段齐全应通过");
+        assert_eq!(fields.len(), 1);
+        let (event, offsets) = &fields[0];
+        assert_eq!(event, "sched_switch");
+        assert_eq!(offsets.get("prev_state"), Some(&32));
+        assert_eq!(offsets.get("next_pid"), Some(&56));
+
+        // 缺 prev_state（异形内核）⇒ 必须降级，不产出可能错配的读数
+        std::fs::write(
+            ev.join("format"),
+            "field:char prev_comm[16];\toffset:8;\tsize:16;\tsigned:0;\n\
+             field:pid_t prev_pid;\toffset:24;\tsize:4;\tsigned:1;\n\
+             field:char next_comm[16];\toffset:40;\tsize:16;\tsigned:0;\n\
+             field:pid_t next_pid;\toffset:56;\tsize:4;\tsigned:1;\n",
+        )
+        .unwrap();
+        let e = resolve_fields(&dir, spec).expect_err("缺 prev_state 必须降级");
+        assert!(e.contains("prev_state"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
