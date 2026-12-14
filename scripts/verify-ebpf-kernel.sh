@@ -10,6 +10,8 @@
 #   - blockio.latency：有 rq 字段的内核才可用；缺字段 ⇒ unsupported + reason（降级合法）
 #   - memory.oom：窗口计数为 0 正常（无 OOM）
 #   - sched.runqlat：任何负载下 count>0
+#   - sched.offcpu：产出走探针本地记录（channel=probe-local，无 bpf-event），
+#     等待类键名必须落在两仓共享契约表内（2026-12-15-offcpu-wait-class.json）
 set -uo pipefail
 
 BIN="${SM_BIN:-./target/release/system-monitor}"
@@ -45,6 +47,24 @@ CNT=$(echo "$OUT" | count_of)
 check "runqlat 产出 ok" "$([ "$STATE" = "ok" ] && echo 1 || echo 0)" "$OUT"
 check "runqlat 窗口内有事件" "$([ "${CNT:-0}" -gt 0 ] && echo 1 || echo 0)" "count=$CNT"
 
+echo "== sched.offcpu（等待类 + 阻塞栈，#74）=="
+OUT=$(run_kind sched.offcpu 3)
+STATE=$(echo "$OUT" | state_of)
+check "offcpu 产出可解析状态" "$(if [ "$STATE" = "ok" ] || [ "$STATE" = "unsupported" ]; then echo 1; else echo 0; fi)" "$OUT"
+if [ "$STATE" = "ok" ]; then
+  # 通道口径：探针本地记录（channel=probe-local），不得伪造 bpf-event/v1
+  check "offcpu 走本地记录通道且无 bpf-event" \
+    "$(echo "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(1 if d.get("channel")=="probe-local" and "event" not in d else 0)' 2>/dev/null)" "$OUT"
+  # 等待类：键名必须落在契约表内（与 manage-agent 同一套命名）
+  check "offcpu 等待类键名在契约表内" \
+    "$(echo "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); n={"unclassified","interruptible","uninterruptible","killable","frozen","stopped","other"}; print(1 if set(d.get("wait_ns",{}))<=n and set(d.get("wait_count",{}))<=n else 0)' 2>/dev/null)" "$OUT"
+  # 直方图 + 计数器 + 阻塞栈质量标注齐全
+  check "offcpu 直方图与计数器齐全" \
+    "$(echo "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); c=d.get("counters",{}); print(1 if isinstance(d.get("histogram",{}).get("buckets"),list) and all(k in c for k in ("switch_out","switch_in","counted","preempt")) else 0)' 2>/dev/null)" "$OUT"
+  check "offcpu 阻塞栈带质量标注" \
+    "$(echo "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(1 if d.get("stack_quality") in ("valid","unsupported") and isinstance(d.get("stacks"),list) else 0)' 2>/dev/null)" "$OUT"
+fi
+
 echo "== blockio.latency（rq 字段探测 + 降级口径）=="
 OUT=$(run_kind blockio.latency 3)
 echo "$OUT"
@@ -79,18 +99,20 @@ PROBE_CNT=$(echo "$OUT" | count_of)
 DELTA=$((RETRANS_AFTER - RETRANS_BEFORE))
 check "tcp 重传计数与内核 netstat 增量一致" "$([ "$PROBE_CNT" = "$DELTA" ] && echo 1 || echo 0)" "probe=$PROBE_CNT netstat_delta=$DELTA"
 
+# 求和用 printf "%.0f" 而非 print：mawk 对超过 2^31 的值会走 %g 输出
+# 科学计数法（如 7.11277e+09），bash 算术立刻报错 —— 长 uptime 的机器必踩。
 echo "== P3 对账：irq.hardirq ↔ /proc/interrupts =="
-IRQ_BEFORE=$(awk 'NR>1 {for(i=2;i<=NF;i++) s+=$i} END{print s+0}' /proc/interrupts)
+IRQ_BEFORE=$(awk 'NR>1 {for(i=2;i<=NF;i++) s+=$i} END{printf "%.0f", s+0}' /proc/interrupts)
 OUT=$(run_kind irq.hardirq 3)
-IRQ_AFTER=$(awk 'NR>1 {for(i=2;i<=NF;i++) s+=$i} END{print s+0}' /proc/interrupts)
+IRQ_AFTER=$(awk 'NR>1 {for(i=2;i<=NF;i++) s+=$i} END{printf "%.0f", s+0}' /proc/interrupts)
 PROBE_CNT=$(echo "$OUT" | count_of)
 DELTA=$((IRQ_AFTER - IRQ_BEFORE))
 check "硬中断事件与 /proc/interrupts 同为正（探针按 (CPU,irq) 精确配对，为其子集）" "$([ "$PROBE_CNT" -gt 0 ] && [ "$DELTA" -gt 0 ] && echo 1 || echo 0)" "probe=$PROBE_CNT interrupts_delta=$DELTA"
 
 echo "== P3 对账：irq.softirq ↔ /proc/softirqs =="
-SOFT_BEFORE=$(awk '{for(i=2;i<=NF;i++) s+=$i} END{print s+0}' /proc/softirqs)
+SOFT_BEFORE=$(awk '{for(i=2;i<=NF;i++) s+=$i} END{printf "%.0f", s+0}' /proc/softirqs)
 OUT=$(run_kind irq.softirq 3)
-SOFT_AFTER=$(awk '{for(i=2;i<=NF;i++) s+=$i} END{print s+0}' /proc/softirqs)
+SOFT_AFTER=$(awk '{for(i=2;i<=NF;i++) s+=$i} END{printf "%.0f", s+0}' /proc/softirqs)
 PROBE_CNT=$(echo "$OUT" | count_of)
 DELTA=$((SOFT_AFTER - SOFT_BEFORE))
 check "软中断事件与 /proc/softirqs 同为正（探针按 (CPU,vec) 精确配对，为其子集）" "$([ "$PROBE_CNT" -gt 0 ] && [ "$DELTA" -gt 0 ] && echo 1 || echo 0)" "probe=$PROBE_CNT softirqs_delta=$DELTA"
