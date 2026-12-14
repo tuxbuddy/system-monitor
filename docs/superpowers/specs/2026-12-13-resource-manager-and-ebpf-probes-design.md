@@ -260,6 +260,10 @@ artifact_ref，x-histogram-batch）：
 | 中断/软中断对账 | 压测机（`iperf3`/`pktgen`） | `/proc/interrupts`、`/proc/softirqs` 增量对比 | P3 的 irq kind 落地后对账（P1 未实现 irq） |
 | GUI 键盘快捷键 | 带窗口管理器的桌面 | `Ctrl/Cmd+7` 切「资源」页 | 切页成功（Xvfb 无 WM 时按键不送达窗口，未能确证） |
 
+> 第 1 行「国产 Linux eBPF 兼容」已于 2026-12-15 闭环（openEuler 24.03 LTS / 内核
+> 6.6.0-28.0.0.34.oe2403.aarch64，QEMU 等价环境），跑测记录与诚实缺口见 §13；
+> 其余行仍 open。
+
 ### 10.6 尚未覆盖（P2/P3 或 v1 边界）
 
 vfs×4、direct_reclaim、major_fault、tcp_retrans、skb_drop、migrations、irq×2；perfbuf 降级与 32 位；
@@ -382,3 +386,103 @@ unsupported 必带 reason），GUI 悬停展示 basis。
   容器 `RetransSegs` +41/3s → MCP `container_bottleneck` 对该容器产出
   `container.bottleneck.network`，basis「窗口内重传 37 / IP 层丢弃 0（合计 37），
   占全系统同窗口 37 的 100%」；其余容器 none、读不到 netns 的容器缺席（诚实降级）。
+
+## 13. 国产 Linux eBPF 兼容跑测记录（issue #73，2026-12-15）
+
+§10.5 第一行「国产 Linux eBPF 兼容」的闭环记录：在**国产发行版内核**上跑通
+`scripts/verify-ebpf-kernel.sh`。本机（macOS arm64）无国产 Linux 真机，按等价环境
+口径用 QEMU 虚拟机跑**完整 openEuler 内核**（非共享宿主内核的容器近似）。
+
+### 13.1 环境
+
+- **发行版**：openEuler 24.03 (LTS)，官方虚拟机镜像
+  `openEuler-24.03-LTS-aarch64.qcow2.xz`（mirrors.huaweicloud.com/openeuler，
+  sha256 `b013eed7…c5f667` 校验通过），cloud-init NoCloud seed 注入 ssh 密钥；
+- **内核**：`6.6.0-28.0.0.34.oe2403.aarch64`（`uname -m` = `aarch64`）；
+- **虚拟化**：macOS arm64 主机 + `qemu-system-aarch64 -accel hvf -cpu host`
+  （HVF 硬件虚拟化直通，非 TCG 模拟；guest 为独立完整内核）；
+- **被测二进制**：`rust:1.97-bookworm` 容器内
+  `cargo build --release --workspace --no-default-features --features ebpf`
+  （clang 编译 15 个 BPF 探针 ELF），aarch64 动态链接产物 scp 进 VM；
+- **执行**：VM 内 root（免密 sudo）
+  `SM_BIN=/tmp/system-monitor bash scripts/verify-ebpf-kernel.sh`，
+  2026-12-14T17:31Z（UTC）。
+
+### 13.2 结论
+
+**全部 PASS（exit 0，尾行「真实内核校验通过」）**。16 kind 中 15 个 `state=ok`；
+`blockio.latency` 按契约走 **`unsupported` + reason**（该内核 tracefs 事件缺 `rq`
+字段），显式降级、不产出读数 —— 与探针能力矩阵一致（判据②）。
+`runqlat` 窗口内有事件、`tcp_retrans` ↔ `/proc/net/snmp RetransSegs`、
+`irq.hardirq` ↔ `/proc/interrupts`、`irq.softirq` ↔ `/proc/softirqs` 对账全部通过。
+
+### 13.3 原始输出（`verify-ebpf-kernel.sh` 全文）
+
+```text
+== 环境 ==
+tracefs ok
+kernel: 6.6.0-28.0.0.34.oe2403.aarch64
+== sched.runqlat（任何负载下应有事件）==
+[PASS] runqlat 产出 ok
+[PASS] runqlat 窗口内有事件
+== blockio.latency（rq 字段探测 + 降级口径）==
+{"reason":"tracefs 事件缺少字段 rq（该内核/回移端口不支持）——按契约降级，不产出可能错配的读数","state":"unsupported"}
+[PASS] 无 rq 字段时降级且说明原因
+== P2 批次（调度/存储/内存域）==
+[PASS] sched.wakeup_latency 产出可解析状态
+[PASS] vfs.read 产出可解析状态
+[PASS] vfs.write 产出可解析状态
+[PASS] vfs.open 产出可解析状态
+[PASS] vfs.fsync 产出可解析状态
+[PASS] memory.direct_reclaim 产出可解析状态
+[PASS] memory.major_fault 产出可解析状态
+== P3 批次（网络域 + 中断域）==
+[PASS] net.tcp_retrans 产出可解析状态
+[PASS] net.skb_drop 产出可解析状态
+[PASS] sched.migrations 产出可解析状态
+[PASS] irq.hardirq 产出可解析状态
+[PASS] irq.softirq 产出可解析状态
+== P3 对账：tcp_retrans ↔ /proc/net/snmp RetransSegs ==
+[PASS] tcp 重传计数与内核 netstat 增量一致
+== P3 对账：irq.hardirq ↔ /proc/interrupts ==
+[PASS] 硬中断事件与 /proc/interrupts 同为正（探针按 (CPU,irq) 精确配对，为其子集）
+== P3 对账：irq.softirq ↔ /proc/softirqs ==
+[PASS] 软中断事件与 /proc/softirqs 同为正（探针按 (CPU,vec) 精确配对，为其子集）
+== 计数类（无错误/无 OOM 时应为 0，不报错）==
+[PASS] blockio.error 产出可解析状态
+[PASS] memory.oom 产出可解析状态
+== 对账基准快照（供人工对账）==
+pgmajfault 700
+真实内核校验通过
+```
+
+### 13.4 逐 kind 状态快照（判据②对账，2026-12-14T17:32:06Z）
+
+```text
+sched.runqlat state=ok
+blockio.latency state=unsupported reason=tracefs 事件缺少字段 rq（该内核/回移端口不支持）——按契约降级，不产出可能错配的读数
+blockio.error state=ok
+memory.oom state=ok
+sched.wakeup_latency state=ok
+vfs.read state=ok
+vfs.write state=ok
+vfs.open state=ok
+vfs.fsync state=ok
+memory.direct_reclaim state=ok
+memory.major_fault state=ok
+net.tcp_retrans state=ok
+net.skb_drop state=ok
+sched.migrations state=ok
+irq.hardirq state=ok
+irq.softirq state=ok
+```
+
+### 13.5 诚实缺口（本条闭环后 §10.5 仍 open 的部分）
+
+- 等价环境是 **QEMU 虚拟机**（openEuler 官方云镜像），不是麒麟/统信/欧拉**物理真机**；
+  发行版只覆盖欧拉（openEuler 24.03 LTS），麒麟（Kylin）、统信（UOS）、deepin 未覆盖；
+- `blockio.latency` **正向路径**（带 `rq` 字段的内核）在 6.6.0-28.0.0.34.oe2403 上
+  同样无 `rq` ⇒ 仍只验到降级路径（§10.5 第三行仍 open）；
+- aarch64 虚拟机 ≠ 树莓派物理真机（§10.5 第二行仍 open，仅部分佐证 ARM64 Linux 路径）；
+- 本次为一次性本地跑测，**未把 openEuler 档进 CI**：`ebpf-kernel` job 仍跑
+  ubuntu-24.04 宿主内核，CI 不自动回归本条。
