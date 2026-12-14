@@ -91,6 +91,15 @@ system-monitor mcp --mcp-policy=trusted    # 全放行（仅限受控环境）
 > 仅本机；远端容器观测待控制面按 `resource_id` 提供。镜像 / 容器名 / K8s 命名空间
 > 需运行时元数据，拿不到时按证据契约标 `unsupported` + 原因。
 
+### 容器与 Pod（L0）
+
+| 工具 | 作用 | 关键参数 |
+| --- | --- | --- |
+| `container_list` | 本机容器（cgroup v2 解析）：运行时、容器 id/名、K8s Pod UID 与 QoS、CPU/内存/PIDs/IO 占用与配额、命名空间隔离、启动时间 | — |
+
+> 仅本机；远端容器观测待控制面按 `resource_id` 提供。镜像 / 容器名 / K8s 命名空间
+> 需运行时元数据，拿不到时按证据契约标 `unsupported` + 原因。
+
 ### 诊断会话（L1 簿记，执行由命令风险决定）
 
 | 工具 | 作用 | 关键参数 |
