@@ -333,3 +333,52 @@ unsupported 必带 reason），GUI 悬停展示 basis。
   2. merge/reset 后 loader 的 per-cgroup 累加器与 15 个探针 C 的 `e->cgroup_id` 赋值丢失
      （编译期 E0425 + 回读 grep 抓出）⇒ 重打并逐文件校验；
   3. MCP 归因条目缺 `container_name`（对不上容器、也不便人读）⇒ 补齐。
+
+## 12. 容器级网络指标与网络归因（issue #81，2026-12-14，承接 #72 网络维度缺口）
+
+### 12.1 数据面
+
+- **容器网络速率**（`container.rs`）：`net_rx_bytes`/`net_tx_bytes` =
+  容器 netns 的 `/proc/<pid>/net/dev` 全接口累计求和（取 cgroup 首个进程的视角；
+  读不到 ⇒ None + 证据 `container.net.*` unsupported + reason，不伪造 0）；
+  速率 = 两次累计差值 / 1024 / 间隔（`container_shares` 加 `prev_net`，首次 ⇒ n/a）。
+- **计数类 per-cgroup**（`loader.rs` / `ebpfprog.rs`）：count 聚合补
+  `per_cgroup: Vec<(cgroup_id, count)>`（事件 ≥40B 才读 cg，与延迟类同规），
+  `CountResult.to_json` 输出 `per_cgroup`（cgroup_id 字符串化防 JSON 精度丢失）。
+
+### 12.2 归因判定（执行期修正：BPF cgroup_id 不可用 → netns snmp 差值）
+
+**为什么不用 BPF per-cgroup（真机证据）**：原设计按 issue「复用 cgroup_id 维度」跑
+`net.tcp_retrans` 探针，实测 per-cgroup 落在 **`cgroup_id=1`（root）+ comm=swapper/0**——
+重传在 **softirq 上下文**触发，`current` 是被中断的 idle 线程，cgroup_id 不可归因。
+`CountResult.per_cgroup` 保留（对进程上下文的 kind 有意义），但网络归因改走：
+
+- **per-netns snmp 差值**（`container::net_retrans_window(secs)`）：T0 采样
+  各容器 `/proc/<pid>/net/snmp`（Tcp `RetransSegs` + Ip `InDiscards+OutDiscards`）
+  → sleep → T1 → 差值；snmp 按 **netns** 维护，天然就是容器维度（issue 判据点名的
+  RetransSegs 对账同源）。
+- **分母 = 全系统同窗口总量**（`system_net_total`）：宿主 netns + 独立 netns 容器之和，
+  与宿主共享 netns 的容器去重——宿主 netns 的 snmp **不含**容器独立 netns 计数，
+  拿宿主当分母实测恒为 0。
+
+- `Bottleneck::Network`（kind `container.bottleneck.network`，标签「网络重传/丢包」）：
+  窗口内容器 `RetransSegs + IP 丢弃` ≥ **5 次**（`NETWORK_MIN_EVENTS`）且占全系统同窗口
+  ≥ **50%**（`NETWORK_SHARE_RATIO`）⇒ 判网络，basis 写明重传/丢弃数与占比。
+- 链上位置：节流 > 宿主饱和 > 内存 > IO 时延 > **网络** > none；
+  **数据缺席只在「即将落回 none」时记 insufficient**（正结论不被网络缺席推翻，与 #72 同则）；
+  数据可得且不达标 ⇒ none 且不标 insufficient（小样本不误报）。
+- 窗口来源：MCP/GUI 归因调 `net_retrans_window`（GUI 2s、MCP 随 `secs`）；
+  输出带 `net_window` 说明（state + system_retrans/system_ip_discards/containers_covered，
+  或 unsupported + reason）。
+
+### 12.3 对外面与验证
+
+- GUI 容器 Tab 新增**「↑↓KB/s」列**（收/发速率，两次累计字节差值，首次采样 n/a）；
+- e2e 新增断言：`net_window` 形态（ok/unsupported）、归因/列表条目带
+  `net_rx_bytes`/`net_tx_bytes` 字段；
+- 单测：`parse_net_dev` 求和/畸形行、`parse_net_snmp` 提取、`system_net_total` 去重、
+  网络速率两帧、判定链 3 项（主导触发 / 阈值下 none / 缺席的两种归宿）；
+- **真机正向**（本机 docker，netem 30% 丢包 + 持久 TCP 流生成器）：
+  容器 `RetransSegs` +41/3s → MCP `container_bottleneck` 对该容器产出
+  `container.bottleneck.network`，basis「窗口内重传 37 / IP 层丢弃 0（合计 37），
+  占全系统同窗口 37 的 100%」；其余容器 none、读不到 netns 的容器缺席（诚实降级）。

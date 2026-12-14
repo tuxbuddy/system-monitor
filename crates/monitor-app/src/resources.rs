@@ -50,15 +50,21 @@ pub struct ContainerShare {
     /// None = 无上次采样 / 数据不足 ⇒ 页面显示 n/a（**不猜数**）。
     pub cpu_pct: Option<f32>,
     pub mem_pct: f32,
+    /// 网络收速率（KB/s，两次累计字节差值）；None = 无上次采样 / 读不到 netns 计数。
+    pub net_rx_kbps: Option<f32>,
+    /// 网络发速率（KB/s，同上）。
+    pub net_tx_kbps: Option<f32>,
 }
 
-/// 按容器汇总 CPU/内存占比。
+/// 按容器汇总 CPU/内存/网络占比。
 ///
 /// `prev_cpu_usec`：上一次采样时各容器 `resource_id → cpu_usage_usec`；
 /// `interval_secs`：两次采样间隔。CPU 百分比 = Δcpu_usec/1e6 / 间隔 / CPU 数 × 100。
+/// `prev_net`：上一次采样 `resource_id → (rx_bytes, tx_bytes)`（#81）；速率 = Δ字节 / 1024 / 间隔。
 pub fn container_shares(
     containers: &[ContainerInfo],
     prev_cpu_usec: &std::collections::HashMap<String, u64>,
+    prev_net: &std::collections::HashMap<String, (u64, u64)>,
     interval_secs: f64,
     cpus: usize,
     total_mem_kb: u64,
@@ -74,11 +80,29 @@ pub fn container_shares(
                 ),
                 _ => None,
             };
+            let (net_rx_kbps, net_tx_kbps) = match (
+                c.net_rx_bytes,
+                c.net_tx_bytes,
+                prev_net.get(&rid),
+                interval_secs,
+            ) {
+                (Some(rx), Some(tx), Some((prx, ptx)), secs)
+                    if secs > 0.0 && rx >= *prx && tx >= *ptx =>
+                {
+                    (
+                        Some(((rx - prx) as f64 / 1024.0 / secs) as f32),
+                        Some(((tx - ptx) as f64 / 1024.0 / secs) as f32),
+                    )
+                }
+                _ => (None, None),
+            };
             ContainerShare {
                 resource_id: rid,
                 runtime: c.identity.runtime.as_str().to_string(),
                 pod_uid: c.identity.pod_uid.clone(),
                 cpu_pct,
+                net_rx_kbps,
+                net_tx_kbps,
                 mem_pct: match (c.memory_current, total_mem_kb) {
                     (Some(bytes), total) if total > 0 => {
                         (bytes as f64 / (total as f64 * 1024.0) * 100.0) as f32
@@ -304,12 +328,20 @@ mod tests {
         let mut prev = std::collections::HashMap::new();
         prev.insert(c.identity.resource_id(), 1_000_000u64);
         // 有上次采样 ⇒ 有百分比
-        let s = container_shares(std::slice::from_ref(&c), &prev, 2.0, 4, 8 * 1024 * 1024);
+        let s = container_shares(
+            std::slice::from_ref(&c),
+            &prev,
+            &std::collections::HashMap::new(),
+            2.0,
+            4,
+            8 * 1024 * 1024,
+        );
         assert_eq!(s.len(), 1);
         assert!(s[0].cpu_pct.is_some(), "两次采样应给出 CPU%");
         // 无上次采样 ⇒ None（不猜数）
         let s2 = container_shares(
             std::slice::from_ref(&c),
+            &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             2.0,
             4,
@@ -317,6 +349,55 @@ mod tests {
         );
         assert!(s2[0].cpu_pct.is_none(), "首次采样不得猜 CPU%");
         assert!(s2[0].mem_pct > 0.0);
+    }
+
+    /// #81：网络速率 = 两次累计字节差值；无上次采样 / 读不到计数 ⇒ None（不猜数）。
+    #[test]
+    fn container_shares_net_rate_needs_two_samples() {
+        let mut c = ContainerInfo::default();
+        c.identity.runtime = monitor_linux::container::Runtime::Docker;
+        c.identity.container_id = Some("abc123def456".to_string());
+        c.net_rx_bytes = Some(100 * 1024);
+        c.net_tx_bytes = Some(50 * 1024);
+        let mut prev = std::collections::HashMap::new();
+        prev.insert(c.identity.resource_id(), (0u64, 0u64));
+        // 2 秒内收 100KB / 发 50KB ⇒ 50 / 25 KB/s
+        let s = container_shares(
+            std::slice::from_ref(&c),
+            &std::collections::HashMap::new(),
+            &prev,
+            2.0,
+            4,
+            8 * 1024 * 1024,
+        );
+        let rx = s[0].net_rx_kbps.expect("两次采样应给出收速率");
+        let tx = s[0].net_tx_kbps.expect("两次采样应给出发速率");
+        assert!((rx - 50.0).abs() < 0.01, "收速率应 50KB/s，实际 {rx}");
+        assert!((tx - 25.0).abs() < 0.01, "发速率应 25KB/s，实际 {tx}");
+        // 无上次采样 ⇒ None（不猜数）
+        let s2 = container_shares(
+            std::slice::from_ref(&c),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            2.0,
+            4,
+            8 * 1024 * 1024,
+        );
+        assert!(s2[0].net_rx_kbps.is_none(), "首次采样不得猜网络速率");
+        assert!(s2[0].net_tx_kbps.is_none());
+        // 读不到网络计数 ⇒ None（不伪造 0）
+        let mut c3 = ContainerInfo::default();
+        c3.identity.runtime = monitor_linux::container::Runtime::Docker;
+        c3.identity.container_id = Some("abc123def456".to_string());
+        let s3 = container_shares(
+            std::slice::from_ref(&c3),
+            &std::collections::HashMap::new(),
+            &prev,
+            2.0,
+            4,
+            8 * 1024 * 1024,
+        );
+        assert!(s3[0].net_rx_kbps.is_none(), "无 netns 计数不得显示 0 速率");
     }
 
     #[test]

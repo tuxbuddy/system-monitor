@@ -9,6 +9,7 @@
 //! | `host_cpu_saturated` | 宿主 CPU 使用率高（≥ 阈值）且容器未节流 ⇒ 压力来自**宿主**，不是配额 |
 //! | `memory_pressure` | `memory.high` 被逼近（current ≥ high×阈值）或 memory.pressure some/full > 0 |
 //! | `io_latency_high` | 容器级 IO 时延 p99 明显高于宿主同窗口 p99（倍数 ≥ 阈值） |
+//! | `network` | 窗口内容器重传+丢包占宿主同窗口 ≥ 50% 且 ≥ 5 次（#81） |
 //! | `none` | 以上都不成立（且数据可得） |
 //!
 //! 数据不可得时（读不到 cpu.stat / memory.pressure / 无探针窗口）→ **unsupported + reason**，
@@ -25,6 +26,10 @@ pub const HOST_CPU_SATURATED_PCT: f64 = 85.0;
 pub const MEM_HIGH_RATIO: f64 = 0.9;
 /// 容器 IO 时延高于宿主的倍数阈值。
 pub const IO_LATENCY_RATIO: f64 = 3.0;
+/// 网络归因：容器在宿主同窗口重传+丢包中的最低占比（#81）。
+pub const NETWORK_SHARE_RATIO: f64 = 0.5;
+/// 网络归因：窗口内容器重传+丢包的最低事件数（低于此不判网络，避免小样本抖动）。
+pub const NETWORK_MIN_EVENTS: u64 = 5;
 
 /// 归因结论类别。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -37,6 +42,8 @@ pub enum Bottleneck {
     MemoryPressure,
     /// 容器级 IO 时延偏高。
     IoLatencyHigh,
+    /// 容器网络重传/丢包占宿主同窗口主导（#81）。
+    Network,
     /// 未发现明显瓶颈。
     None,
 }
@@ -48,6 +55,7 @@ impl Bottleneck {
             Bottleneck::HostCpuSaturated => "container.bottleneck.host_cpu_saturated",
             Bottleneck::MemoryPressure => "container.bottleneck.memory_pressure",
             Bottleneck::IoLatencyHigh => "container.bottleneck.io_latency_high",
+            Bottleneck::Network => "container.bottleneck.network",
             Bottleneck::None => "container.bottleneck.none",
         }
     }
@@ -58,6 +66,7 @@ impl Bottleneck {
             Bottleneck::HostCpuSaturated => "宿主 CPU 饱和",
             Bottleneck::MemoryPressure => "内存压力",
             Bottleneck::IoLatencyHigh => "IO 时延偏高",
+            Bottleneck::Network => "网络重传/丢包",
             Bottleneck::None => "无明显瓶颈",
         }
     }
@@ -75,6 +84,11 @@ pub struct AttributionInput<'a> {
     pub host_io_p99_ns: Option<u64>,
     /// 容器级 IO 延迟（count, p99_ns），来自探针的 per-cgroup 维度。
     pub container_io: Option<(u64, u64)>,
+    /// 容器网络（重传数, 丢包数），来自计数类探针的 per-cgroup 维度（#81）。
+    /// None = 探针窗口不可得（无 ebpf feature / 能力位缺失），网络维度记 insufficient。
+    pub container_net: Option<(u64, u64)>,
+    /// 全系统同窗口网络（重传数, IP 丢弃数）总量（容器 netns 已去重合并），用于算容器占比。
+    pub host_net: Option<(u64, u64)>,
 }
 
 /// 归因结果：结论 + 依据（可解释）。
@@ -196,9 +210,41 @@ pub fn attribute(input: &AttributionInput<'_>) -> Attribution {
         };
     }
 
+    // --- 5. 网络：容器在宿主同窗口的重传/丢包占比（#81）---
+    // 数据可得才判定；不可得只在「即将落回 none」时记 insufficient——
+    // 若更高优先级已给出正结论，网络维度缺失不推翻它（与 #72 的不提前返回原则一致）。
+    match (input.container_net, input.host_net) {
+        (Some((cretrans, cdrop)), Some((hretrans, hdrop))) => {
+            let c = cretrans.saturating_add(cdrop);
+            let h = hretrans.saturating_add(hdrop);
+            if c >= NETWORK_MIN_EVENTS
+                && h > 0
+                && (c as f64 / h as f64) >= NETWORK_SHARE_RATIO
+            {
+                return Attribution {
+                    bottleneck: Bottleneck::Network,
+                    basis: format!(
+                        "窗口内重传 {cretrans} / IP 层丢弃 {cdrop}（合计 {c}），占全系统同窗口 {h} 的 {:.0}%（≥ {:.0}% 且 ≥ {NETWORK_MIN_EVENTS} 次）",
+                        c as f64 / h as f64 * 100.0,
+                        NETWORK_SHARE_RATIO * 100.0
+                    ),
+                    insufficient: None,
+                };
+            }
+        }
+        _ => {
+            if insufficient.is_none() {
+                insufficient = Some(
+                    "网络维度不可得：计数类探针窗口未产出（无 ebpf feature / 能力位缺失 / 租约占用）"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     Attribution {
         bottleneck: Bottleneck::None,
-        basis: "未见配额节流 / 宿主饱和 / 内存压力 / IO 时延异常".to_string(),
+        basis: "未见配额节流 / 宿主饱和 / 内存压力 / IO 时延 / 网络异常".to_string(),
         insufficient,
     }
 }
@@ -292,6 +338,8 @@ mod tests {
             host_cpu_pct: Some(95.0),
             host_io_p99_ns: None,
             container_io: None,
+            container_net: None,
+            host_net: None,
         });
         // 自身配额节流优先于宿主饱和（issue 判据①）
         assert_eq!(a.bottleneck, Bottleneck::CpuQuotaThrottled);
@@ -312,6 +360,8 @@ mod tests {
             host_cpu_pct: Some(95.0),
             host_io_p99_ns: None,
             container_io: None,
+            container_net: None,
+            host_net: None,
         });
         assert_eq!(a.bottleneck, Bottleneck::HostCpuSaturated);
     }
@@ -329,6 +379,8 @@ mod tests {
             host_cpu_pct: Some(10.0),
             host_io_p99_ns: None,
             container_io: None,
+            container_net: None,
+            host_net: None,
         });
         assert_eq!(a.bottleneck, Bottleneck::MemoryPressure);
     }
@@ -342,6 +394,8 @@ mod tests {
             host_cpu_pct: Some(10.0),
             host_io_p99_ns: Some(1_000),
             container_io: Some((10, 10_000)),
+            container_net: None,
+            host_net: None,
         });
         assert_eq!(a.bottleneck, Bottleneck::IoLatencyHigh);
     }
@@ -355,6 +409,8 @@ mod tests {
             host_cpu_pct: Some(10.0),
             host_io_p99_ns: None,
             container_io: None,
+            container_net: None,
+            host_net: None,
         });
         assert!(a.insufficient.is_some(), "数据不足必须如实标注");
     }
@@ -372,8 +428,108 @@ mod tests {
             host_cpu_pct: Some(5.0),
             host_io_p99_ns: Some(1000),
             container_io: Some((5, 1100)),
+            // 网络数据可得且占比低（2/20 = 10% < 50%）⇒ 真·健康，不带 insufficient
+            container_net: Some((1, 1)),
+            host_net: Some((10, 10)),
         });
         assert_eq!(a.bottleneck, Bottleneck::None);
+        assert!(a.insufficient.is_none(), "各维度数据可得且健康不应标数据不足");
+    }
+
+    /// #81：容器在宿主同窗口的重传/丢包占主导 ⇒ 网络归因。
+    #[test]
+    fn network_dominance_triggers() {
+        let c = ContainerInfo {
+            cpu_nr_throttled: Some(0),
+            cpu_nr_periods: Some(100),
+            ..ctl()
+        };
+        let a = attribute(&AttributionInput {
+            container: &c,
+            prev_throttled: Some(0),
+            host_cpu_pct: Some(10.0),
+            host_io_p99_ns: None,
+            container_io: None,
+            container_net: Some((8, 4)), // 合计 12
+            host_net: Some((10, 6)),    // 合计 16 ⇒ 75% ≥ 50% 且 ≥ 5 次
+        });
+        assert_eq!(a.bottleneck, Bottleneck::Network);
         assert!(a.insufficient.is_none());
+        assert!(a.basis.contains("75"), "判据应写明占比：{}", a.basis);
+        assert!(a.basis.contains("重传 8"), "判据应写明重传数：{}", a.basis);
+    }
+
+    /// #81：小样本或占比不足 ⇒ 不判网络（避免抖动误报）。
+    #[test]
+    fn network_below_threshold_is_none() {
+        let base = ContainerInfo {
+            cpu_nr_throttled: Some(0),
+            cpu_nr_periods: Some(100),
+            ..ctl()
+        };
+        // 占比够但次数不足（2 < 5）
+        let a = attribute(&AttributionInput {
+            container: &base,
+            prev_throttled: Some(0),
+            host_cpu_pct: Some(10.0),
+            host_io_p99_ns: None,
+            container_io: None,
+            container_net: Some((2, 0)),
+            host_net: Some((2, 0)),
+        });
+        assert_eq!(a.bottleneck, Bottleneck::None, "小样本不得判网络");
+        // 次数够但占比不足（6/40 = 15% < 50%）
+        let b = attribute(&AttributionInput {
+            container: &base,
+            prev_throttled: Some(0),
+            host_cpu_pct: Some(10.0),
+            host_io_p99_ns: None,
+            container_io: None,
+            container_net: Some((5, 1)),
+            host_net: Some((30, 10)),
+        });
+        assert_eq!(b.bottleneck, Bottleneck::None, "占比不足不得判网络");
+        assert!(b.insufficient.is_none(), "数据可得且不达标不是数据不足");
+    }
+
+    /// #81：网络维度缺席的两种归宿——
+    /// 有正结论 ⇒ 不被推翻（不标 insufficient）；无结论 ⇒ none + 数据不足（不伪造健康）。
+    #[test]
+    fn missing_network_keeps_positive_and_marks_none_unreliable() {
+        // 有正结论（节流）：网络缺席不影响
+        let throttled = ContainerInfo {
+            cpu_nr_throttled: Some(9),
+            cpu_nr_periods: Some(100),
+            ..ctl()
+        };
+        let a = attribute(&AttributionInput {
+            container: &throttled,
+            prev_throttled: Some(2),
+            host_cpu_pct: Some(10.0),
+            host_io_p99_ns: None,
+            container_io: None,
+            container_net: None,
+            host_net: None,
+        });
+        assert_eq!(a.bottleneck, Bottleneck::CpuQuotaThrottled);
+        assert!(a.insufficient.is_none(), "正结论不应被网络缺席污染");
+        // 无正结论：落回 none 且如实标数据不足
+        let healthy = ContainerInfo {
+            cpu_nr_throttled: Some(0),
+            cpu_nr_periods: Some(100),
+            ..ctl()
+        };
+        let b = attribute(&AttributionInput {
+            container: &healthy,
+            prev_throttled: Some(0),
+            host_cpu_pct: Some(10.0),
+            host_io_p99_ns: None,
+            container_io: None,
+            container_net: None,
+            host_net: None,
+        });
+        assert_eq!(b.bottleneck, Bottleneck::None);
+        let reason = b.insufficient.expect("网络缺席必须记数据不足");
+        assert!(reason.contains("网络"), "{reason}");
     }
 }

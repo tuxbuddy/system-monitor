@@ -282,6 +282,10 @@ impl PerfHistory {
     }
 }
 
+/// 容器级网络窗口（#81）：resource_id → (RetransSegs 差值, IP 丢弃差值)，
+/// 以及宿主同窗口的同形差值。
+type ContainerNetWindow = (std::collections::HashMap<String, (u64, u64)>, (u64, u64));
+
 /// 后台远端操作的结果投递（#15：UI 线程零阻塞）。
 enum UiJobOutcome {
     /// 通用操作结果（走 report 管道）。
@@ -296,11 +300,13 @@ enum UiJobOutcome {
     Groups(Vec<cgroup::GroupState>),
     /// 容器列表刷新（资源页用）。
     Containers(Vec<monitor_linux::container::ContainerInfo>),
-    /// 容器级瓶颈归因（issue #72）：容器快照 + per-cgroup IO 时延维度 + 宿主 p99。
+    /// 容器级瓶颈归因（issue #72/#81）：容器快照 + per-cgroup IO 时延 + 网络计数窗口。
+    /// net = Some((cgroup_id → (重传, 丢包), (宿主重传, 宿主丢包)))；None = 网络维度不可得。
     ContainerAttribution {
         containers: Vec<monitor_linux::container::ContainerInfo>,
         per_cgroup: Vec<(u64, u64, u64)>,
         host_io_p99_ns: Option<u64>,
+        net: Option<ContainerNetWindow>,
     },
     /// 资源页探针窗口结果（kind + 结果 JSON）。
     ProbeWindow(String, Result<serde_json::Value, String>),
@@ -328,6 +334,10 @@ pub struct CpuManagerApp {
     container_attribution_running: bool,
     /// 上次容器采样的 CPU 累计时间（resource_id → cpu_usage_usec），用于算 CPU 占比。
     containers_prev_cpu: std::collections::HashMap<String, u64>,
+    /// 上次容器采样的网络累计字节（resource_id → (rx, tx)），用于算网络速率（#81）。
+    containers_prev_net: std::collections::HashMap<String, (u64, u64)>,
+    /// 容器扫描作业内是否在跑（10s 周期刷新的防重入标志）。
+    containers_running: bool,
     /// 上次容器采样时刻（用于两次采样的时间差）。
     containers_prev_at: Option<std::time::Instant>,
     /// PSI 压力（资源页总览条用；不可用时 None，不显示 0 冒充）。
@@ -488,10 +498,18 @@ impl CpuManagerApp {
                     }
                     _ => (Vec::new(), None),
                 };
+                // 网络归因窗口（#81）：per-netns snmp 差值（T0 → sleep2s → T1）。
+                // 用 netstat 而非 BPF per-cgroup：重传在 softirq 上下文，
+                // current 是被中断的 idle 线程（实测 swapper/0、cgroup=root），cgroup_id 不可归因。
+                let net = {
+                    let (map, host, _) = monitor_linux::container::net_retrans_window(2);
+                    host.map(|h| (map, h))
+                };
                 UiJobOutcome::ContainerAttribution {
                     containers,
                     per_cgroup,
                     host_io_p99_ns: host_p99,
+                    net,
                 }
             });
         }
@@ -634,16 +652,22 @@ impl CpuManagerApp {
                     let shares = crate::resources::container_shares(
                         &self.containers,
                         &self.containers_prev_cpu,
+                        &self.containers_prev_net,
                         self.containers_interval_secs(),
                         self.usage.core_percent.len(),
                         total_mem_kb,
                     );
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.monospace("资源 ID                 运行时     Pod UID                          CPU%    内存%   瓶颈");
+                        ui.monospace("资源 ID                 运行时     Pod UID                          CPU%    内存%  ↑↓KB/s     瓶颈");
                         for s in shares.iter().take(200) {
                             let cpu = match s.cpu_pct {
                                 Some(v) => format!("{v:>5.1}"),
                                 None => "  n/a".to_string(),
+                            };
+                            // 网络速率（#81）：两次累计字节差值；无上次采样 ⇒ n/a（不猜数）
+                            let net = match (s.net_rx_kbps, s.net_tx_kbps) {
+                                (Some(rx), Some(tx)) => format!("{rx:>5.1}/{tx:<5.1}"),
+                                _ => format!("{:<11}", "n/a"),
                             };
                             let bottleneck = self
                                 .container_attribution
@@ -651,12 +675,13 @@ impl CpuManagerApp {
                                 .map(|(label, _)| label.clone())
                                 .unwrap_or_else(|| "-".to_string());
                             ui.monospace(format!(
-                                "{:<24} {:<10} {:<32} {} {:>5.1}  {:<8}",
+                                "{:<24} {:<10} {:<32} {} {:>5.1}  {:<11} {:<8}",
                                 truncate_chars(&s.resource_id, 24),
                                 s.runtime,
                                 truncate_chars(s.pod_uid.as_deref().unwrap_or("-"), 32),
                                 cpu,
                                 s.mem_pct,
+                                net,
                                 bottleneck
                             ))
                             .on_hover_text(
@@ -800,6 +825,7 @@ impl CpuManagerApp {
         let shares = crate::resources::container_shares(
             &self.containers,
             &self.containers_prev_cpu,
+            &self.containers_prev_net,
             self.containers_interval_secs(),
             self.usage.core_percent.len(),
             total_mem_kb,
@@ -893,6 +919,8 @@ impl CpuManagerApp {
             container_attribution_at: None,
             container_attribution_running: false,
             containers_prev_cpu: std::collections::HashMap::new(),
+            containers_prev_net: std::collections::HashMap::new(),
+            containers_running: false,
             containers_prev_at: None,
             psi_cpu_some10: None,
             psi_mem_some10: None,
@@ -1038,7 +1066,17 @@ impl CpuManagerApp {
         self.psi_cpu_some10 = psi.cpu.map(|r| r.some.avg10);
         self.psi_mem_some10 = psi.memory.map(|r| r.some.avg10);
         self.psi_io_some10 = psi.io.map(|r| r.some.avg10);
-        if self.host_sel.is_none() && self.containers.is_empty() {
+        // 容器扫描（10s 周期 + 防重入）：只跑一次会让 prev 基线永远没有第二帧，
+        // CPU% / 网络速率恒 n/a（#81 判据1 的直接阻塞）。
+        if self.host_sel.is_none()
+            && !self.containers_running
+            && (self.containers.is_empty()
+                || self
+                    .containers_prev_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(10))
+                    .unwrap_or(true))
+        {
+            self.containers_running = true;
             self.spawn_job(|| UiJobOutcome::Containers(monitor_linux::container::detect()));
         }
         self.pi = pi::read_pi_stats();
@@ -1354,9 +1392,14 @@ impl CpuManagerApp {
                     containers: c,
                     per_cgroup,
                     host_io_p99_ns,
+                    net,
                 } => {
                     // 归因判定在主线程做（需要与上次节流基线比对）
                     let host_cpu = self.usage.total_percent as f64;
+                    let (net_map, host_net) = match net {
+                        Some((m, h)) => (m, Some(h)),
+                        None => (std::collections::HashMap::new(), None),
+                    };
                     let mut atts = std::collections::HashMap::new();
                     let mut next_prev = std::collections::HashMap::new();
                     for ct in &c {
@@ -1372,6 +1415,8 @@ impl CpuManagerApp {
                                 host_cpu_pct: Some(host_cpu),
                                 host_io_p99_ns,
                                 container_io,
+                                container_net: net_map.get(&rid).copied(),
+                                host_net,
                             },
                         );
                         atts.insert(rid.clone(), (att.bottleneck.label().to_string(), att.basis.clone()));
@@ -1384,13 +1429,24 @@ impl CpuManagerApp {
                     self.containers = c;
                 }
                 UiJobOutcome::Containers(c) => {
-                    // 记录上一次累计值 → 下次可算 CPU 占比（首次无 ⇒ 显示 n/a）
+                    // 记录上一次累计值 → 下次可算 CPU 占比 / 网络速率（首次无 ⇒ 显示 n/a）
                     self.containers_prev_cpu = self
                         .containers
                         .iter()
                         .filter_map(|x| x.cpu_usage_usec.map(|u| (x.identity.resource_id(), u)))
                         .collect();
+                    self.containers_prev_net = self
+                        .containers
+                        .iter()
+                        .filter_map(|x| match (x.net_rx_bytes, x.net_tx_bytes) {
+                            (Some(rx), Some(tx)) => {
+                                Some((x.identity.resource_id(), (rx, tx)))
+                            }
+                            _ => None,
+                        })
+                        .collect();
                     self.containers_prev_at = Some(std::time::Instant::now());
+                    self.containers_running = false;
                     self.containers = c;
                 }
                 UiJobOutcome::ProbeWindow(_kind, res) => {
