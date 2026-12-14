@@ -1370,7 +1370,7 @@ impl CpuManagerApp {
                                 container: ct,
                                 prev_throttled: self.containers_prev_throttled.get(&rid).copied(),
                                 host_cpu_pct: Some(host_cpu),
-                                host_io_p99_ns: host_io_p99_ns,
+                                host_io_p99_ns,
                                 container_io,
                             },
                         );
