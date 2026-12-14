@@ -2827,4 +2827,35 @@ mod evidence_surface_tests {
         let tools = r3["result"]["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "container_bottleneck"));
     }
+
+    /// #79 后续：远端 CPU 差值在 MCP 层的两帧复现（真机，SM_LIVE_HOST 指定才跑）。
+    /// 打印两帧 cpu 与 freshness，供定位「远端 0%」断在哪一层。
+    #[test]
+    fn remote_percent_across_calls() {
+        let Ok(host) = std::env::var("SM_LIVE_HOST") else {
+            return;
+        };
+        let mut s = Server::new();
+        let args = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"system_overview","arguments":{{"host":"{host}"}}}}}}"#
+        );
+        let r1 = call(&mut s, &args);
+        let v1: Value = payload(&r1);
+        println!("call1: cpu={:?} load={:?}", v1.get("cpu"), v1.get("load"));
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let r2 = call(&mut s, &args);
+        let v2: Value = payload(&r2);
+        println!(
+            "call2: cpu={:?} load={:?} fresh={:?}",
+            v2.get("cpu"),
+            v2.get("load"),
+            v2.get("freshness")
+        );
+        // 形状判据：首帧无基线为 0（合法），第二帧必须仍是完整结构且未标 stale
+        assert_eq!(v1["cpu"]["count"], v2["cpu"]["count"], "核数两帧一致");
+        assert_eq!(v2["cpu"]["cores"].as_array().map(|a| a.len()), Some(4));
+        assert!((0.0..=100.0).contains(&v2["cpu"]["total_percent"].as_f64().unwrap()));
+        assert_eq!(v2["freshness"]["stale"], false);
+        assert!(v1["cpu"]["total_percent"].as_f64().unwrap() <= 100.0);
+    }
 }
