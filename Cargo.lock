@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-agent"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "libc",
  "monitor-core",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-app"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "eframe",
  "egui_extras",
@@ -1865,14 +1865,14 @@ dependencies = [
 
 [[package]]
 name = "monitor-core"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "monitor-linux"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "aya",
  "libc",
@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-remote"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "monitor-core",
  "monitor-linux",
@@ -3498,7 +3498,7 @@ dependencies = [
 
 [[package]]
 name = "system-monitor"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "eframe",
  "libc",
