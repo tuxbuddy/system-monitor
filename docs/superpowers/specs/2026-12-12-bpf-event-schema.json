@@ -34,7 +34,8 @@
         "sched.wakeup_latency",
         "sched.migrations",
         "disk.smart",
-        "memory.edac"
+        "memory.edac",
+        "cpu.throttling"
       ],
       "description": "事件种类；与 kind 命名表一一对应，单位固定。"
     },
@@ -51,7 +52,8 @@
       "enum": [
         "nanoseconds",
         "microseconds",
-        "count"
+        "count",
+        "percent"
       ]
     },
     "labels": {

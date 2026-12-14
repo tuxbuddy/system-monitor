@@ -91,6 +91,11 @@
       "kind": "memory.edac",
       "unit": "count",
       "description": "EDAC 内存纠错计数"
+    },
+    {
+      "kind": "cpu.throttling",
+      "unit": "percent",
+      "description": "CPU 节流占比（nr_throttled/nr_periods）"
     }
   ],
   "event_cases": [
@@ -619,6 +624,34 @@
         "observed_at": "2026-12-14T00:00:02Z",
         "value": 1,
         "unit": "microseconds"
+      }
+    },
+    {
+      "name": "cpu_throttling_ok",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "cpu.throttling",
+        "observed_at": "2026-12-14T00:00:03Z",
+        "value": 35.2,
+        "unit": "percent",
+        "labels": {
+          "cgroup": "/kubepods/burstable/pod1/deadbeef",
+          "container_id": "deadbeef",
+          "cgroup_version": "v2"
+        }
+      }
+    },
+    {
+      "name": "cpu_throttling_wrong_unit_rejected",
+      "expect": "invalid",
+      "error_code": "unit_mismatch",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "cpu.throttling",
+        "observed_at": "2026-12-14T00:00:04Z",
+        "value": 1,
+        "unit": "count"
       }
     }
   ],
