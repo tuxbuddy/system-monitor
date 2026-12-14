@@ -272,6 +272,12 @@ pub struct ContainerInfo {
     pub io_read_bytes: Option<u64>,
     /// 累计写字节（io.stat）。
     pub io_write_bytes: Option<u64>,
+    /// 容器网络命名空间累计收字节（/proc/<pid>/net/dev 全接口求和；读不到 ⇒ None）。
+    pub net_rx_bytes: Option<u64>,
+    /// 容器网络命名空间累计发字节（同上）。
+    pub net_tx_bytes: Option<u64>,
+    /// 容器 netns 视角的代表进程（读 /proc/<pid>/net/* 用；内部字段，不进 JSON）。
+    pub netns_pid: Option<i32>,
     /// 启动时间（RFC3339 UTC）。
     pub start_time: Option<String>,
     /// 命名空间 inode → 是否与宿主共享。
@@ -316,6 +322,8 @@ impl ContainerInfo {
             "pids_max": self.pids_max,
             "io_read_bytes": self.io_read_bytes,
             "io_write_bytes": self.io_write_bytes,
+            "net_rx_bytes": self.net_rx_bytes,
+            "net_tx_bytes": self.net_tx_bytes,
             "start_time": self.start_time,
             "namespaces": self.namespaces.iter()
                 .map(|(k, (ino, shared))| json!({"ns": k, "inode": ino, "shared_with_host": shared}))
@@ -455,6 +463,20 @@ impl ContainerInfo {
             Some("读不到 io.stat 的 wbytes".to_string()),
         );
         push(
+            "container.net.rx_bytes",
+            self.net_rx_bytes.map(|v| json!(v)),
+            "bytes",
+            "cumulative",
+            Some("读不到容器网络命名空间的 /proc/<pid>/net/dev（容器无进程 / hidepid / 权限不足）".to_string()),
+        );
+        push(
+            "container.net.tx_bytes",
+            self.net_tx_bytes.map(|v| json!(v)),
+            "bytes",
+            "cumulative",
+            Some("读不到容器网络命名空间的 /proc/<pid>/net/dev（容器无进程 / hidepid / 权限不足）".to_string()),
+        );
+        push(
             "container.limits.cpu",
             self.cpu_max.clone().map(|v| json!(v)),
             "text",
@@ -563,6 +585,160 @@ fn read_procs(dir: &Path) -> Vec<i32> {
     out
 }
 
+/// 解析 /proc/<pid>/net/dev 文本：全接口累计 (rx_bytes, tx_bytes) 求和。
+/// 首两行是表头；每行 `iface: rx... | tx...`，rx 取第 1 个数、tx 取第 9 个数（'|' 后第 1 个）。
+fn parse_net_dev(text: &str) -> Option<(u64, u64)> {
+    let mut rx: u64 = 0;
+    let mut tx: u64 = 0;
+    let mut seen = false;
+    for line in text.lines().skip(2) {
+        let Some((_, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let nums: Vec<u64> = rest
+            .split_whitespace()
+            .filter_map(|t| t.parse::<u64>().ok())
+            .collect();
+        if nums.len() < 9 {
+            continue;
+        }
+        rx = rx.saturating_add(nums[0]);
+        tx = tx.saturating_add(nums[8]);
+        seen = true;
+    }
+    seen.then_some((rx, tx))
+}
+
+/// 读容器网络命名空间的累计收发字节：取 cgroup 第一个进程的 /proc/<pid>/net/dev
+/// （该路径按进程所在 netns 视角呈现，等价于容器网络命名空间的接口计数）。
+/// 读不到 ⇒ None（证据层标 unsupported + reason，不伪造 0）。
+fn read_net_dev(pid: i32) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/net/dev")).ok()?;
+    parse_net_dev(&text)
+}
+
+/// 解析 /proc/<pid>/net/snmp 文本：返回 (Tcp RetransSegs, Ip InDiscards+OutDiscards)。
+/// snmp 是「段名: 表头行 / 段名: 数值行」成对出现；缺 Tcp 段 ⇒ None（不伪造）。
+/// 为什么用 snmp 而不是 BPF per-cgroup（#81 实测）：重传在 softirq 上下文触发，
+/// `current` 是被中断的 idle 线程（comm=swapper/0、cgroup=root），cgroup_id 不可归因；
+/// netstat/snmp 是**按 netns**维护的，天然就是容器维度。
+pub fn parse_net_snmp(text: &str) -> Option<(u64, u64)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut retrans: Option<u64> = None;
+    let mut discards: Option<u64> = None;
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        let Some((sec, rest)) = lines[i].split_once(':') else {
+            i += 1;
+            continue;
+        };
+        let keys: Vec<&str> = rest.split_whitespace().collect();
+        let is_header = keys.first().is_some_and(|k| k.chars().next().is_some_and(|c| !c.is_ascii_digit()));
+        if !is_header {
+            i += 1;
+            continue;
+        }
+        let vals: Vec<&str> = lines[i + 1]
+            .split_once(':')
+            .map(|(_, v)| v.split_whitespace().collect())
+            .unwrap_or_default();
+        if keys.len() == vals.len() {
+            let get = |name: &str| -> Option<u64> {
+                let idx = keys.iter().position(|k| *k == name)?;
+                vals.get(idx)?.parse().ok()
+            };
+            if sec == "Tcp" {
+                retrans = get("RetransSegs");
+            } else if sec == "Ip" {
+                discards = Some(get("InDiscards").unwrap_or(0) + get("OutDiscards").unwrap_or(0));
+            }
+        }
+        i += 2;
+    }
+    Some((retrans?, discards.unwrap_or(0)))
+}
+
+/// 读某进程所在 netns 的累计 (RetransSegs, IP 丢弃)。
+fn read_net_retrans(pid: i32) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/net/snmp")).ok()?;
+    parse_net_snmp(&text)
+}
+
+/// 网络归因窗口的容器维度（#81）：resource_id → (RetransSegs 差值, IP 丢弃差值)。
+pub type NetDeltaMap = std::collections::HashMap<String, (u64, u64)>;
+
+/// 全系统同窗口网络总量（#81 分母）：宿主 netns + 各**独立** netns 容器的差值之和。
+///
+/// 宿主 netns 的 snmp **不含**容器独立 netns 的计数，直接拿宿主当分母会恒为 0；
+/// 与宿主共享 netns 的容器（hostNetwork 类）与宿主读到的是同一份计数，必须去重。
+pub fn system_net_total(host: (u64, u64), deltas: &[(bool, (u64, u64))]) -> (u64, u64) {
+    let mut total = host;
+    for (shared_netns, d) in deltas {
+        if !shared_netns {
+            total.0 = total.0.saturating_add(d.0);
+            total.1 = total.1.saturating_add(d.1);
+        }
+    }
+    total
+}
+
+/// 网络归因窗口（#81）：T0 采样各容器与宿主的 (RetransSegs, IP 丢弃) 累计 →
+/// sleep `secs` → T1 采样，返回**差值**。
+///
+/// 返回 (resource_id → 容器差值, **全系统同窗口总量**, 读不到时的原因)。
+/// 总量 = 宿主 netns + 独立 netns 容器（共享 netns 去重），见 `system_net_total`——
+/// 宿主 netns 的 snmp 不含容器独立 netns 计数，拿宿主当分母会恒为 0（#81 实测）。
+/// 容器在任一时刻读不到 ⇒ 该容器缺席（上层按 insufficient 处理，不伪造 0）。
+pub fn net_retrans_window(secs: u32) -> (NetDeltaMap, Option<(u64, u64)>, Option<String>) {
+    use std::collections::HashMap;
+    let containers = detect();
+    let mut t0: HashMap<String, (u64, u64)> = HashMap::new();
+    for c in &containers {
+        if let Some(v) = c.netns_pid.and_then(read_net_retrans) {
+            t0.insert(c.identity.resource_id(), v);
+        }
+    }
+    let host0 = read_net_retrans(std::process::id() as i32);
+    std::thread::sleep(std::time::Duration::from_secs(u64::from(secs.max(1))));
+    let mut t1: HashMap<String, (u64, u64)> = HashMap::new();
+    for c in &containers {
+        if let Some(v) = c.netns_pid.and_then(read_net_retrans) {
+            t1.insert(c.identity.resource_id(), v);
+        }
+    }
+    let host1 = read_net_retrans(std::process::id() as i32);
+    let mut out: HashMap<String, (u64, u64)> = HashMap::new();
+    for (rid, a) in t0 {
+        if let Some(b) = t1.get(&rid) {
+            out.insert(rid, (b.0.saturating_sub(a.0), b.1.saturating_sub(a.1)));
+        }
+    }
+    let host = match (host0, host1) {
+        (Some(a), Some(b)) => Some((b.0.saturating_sub(a.0), b.1.saturating_sub(a.1))),
+        _ => None,
+    };
+    let reason = host
+        .is_none()
+        .then(|| "读不到宿主 netns 的 /proc/net/snmp（Tcp 段缺失）".to_string());
+    // 分母 = 全系统总量（宿主 netns + 独立 netns 容器；共享 netns 去重）
+    let total = host.map(|h| {
+        let shared: Vec<(bool, (u64, u64))> = containers
+            .iter()
+            .filter_map(|c| {
+                let d = out.get(&c.identity.resource_id())?;
+                let shared = c
+                    .namespaces
+                    .get("net")
+                    .map(|(_, s)| *s)
+                    .unwrap_or(false);
+                Some((shared, *d))
+            })
+            .collect();
+        system_net_total(h, &shared)
+    });
+    (out, total, reason)
+}
+
 /// 命名空间 inode。
 fn ns_inode(pid: i32, ns: &str) -> Option<u64> {
     let link = std::fs::read_link(format!("/proc/{pid}/ns/{ns}")).ok()?;
@@ -630,6 +806,10 @@ fn collect_container(root: &Path, rel: &str, identity: ContainerIdentity) -> Con
         .min()
         .and_then(|ticks| boot_time_secs().map(|bt| evidence::rfc3339_utc(bt + ticks / clock_ticks())));
 
+    // 容器网络命名空间的累计收发字节（#81：容器级网络指标）
+    let netns_pid = procs.first().copied();
+    let net = netns_pid.and_then(read_net_dev);
+
     // 内存压力（cgroup v2 的 memory.pressure；缺失 ⇒ None，证据层标 unsupported）
     let (mp_some, mp_full) = std::fs::read_to_string(dir.join("memory.pressure"))
         .map(|t| parse_pressure(&t))
@@ -654,6 +834,9 @@ fn collect_container(root: &Path, rel: &str, identity: ContainerIdentity) -> Con
         pids_max: std::fs::read_to_string(dir.join("pids.max")).ok().map(|s| s.trim().to_string()),
         io_read_bytes: io_stat.get("rbytes").copied(),
         io_write_bytes: io_stat.get("wbytes").copied(),
+        net_rx_bytes: net.map(|(r, _)| r),
+        net_tx_bytes: net.map(|(_, t)| t),
+        netns_pid,
         start_time,
         namespaces,
         image: None,
@@ -737,6 +920,54 @@ pub fn in_cgroup_namespace() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_net_dev_sums_all_interfaces() {
+        let text = "Inter-|   Receive                                                |  Transmit\n"
+            .to_string()
+            + " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+            + "    lo: 100 1 0 0 0 0 0 0 200 2 0 0 0 0 0 0\n"
+            + "  eth0: 1000 3 0 0 0 0 0 0 500 4 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(&text), Some((1100, 700)), "全接口求和：rx=100+1000, tx=200+500");
+        // 表头缺失/畸形行：不 panic，按实际解析
+        assert_eq!(parse_net_dev("no colon here\nstill nope\n"), None);
+        assert_eq!(parse_net_dev(""), None);
+        // 只有表头没有数据行 ⇒ None（不伪造 0）
+        let header_only = "a\nb\n";
+        assert_eq!(parse_net_dev(header_only), None);
+    }
+
+    #[test]
+    fn parse_net_snmp_extracts_retrans_and_discards() {
+        // 真实格式（成对的「段名: 表头 / 段名: 数值」行）
+        let text = "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams InUnknownProtos InDiscards InDelivers OutRequests OutDiscards\n\
+Ip: 1 64 100 0 0 0 0 3 99 100 5\n\
+Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts\n\
+Tcp: 1 200 120000 -1 10 20 1 3 4 1000 900 42 0 5\n";
+        assert_eq!(
+            parse_net_snmp(text),
+            Some((42, 8)),
+            "RetransSegs=42，InDiscards+OutDiscards=3+5=8"
+        );
+        // 缺 Tcp 段 ⇒ None（不伪造）
+        let no_tcp = "Ip: Forwarding InDiscards OutDiscards\nIp: 1 0 0\n";
+        assert_eq!(parse_net_snmp(no_tcp), None);
+        // 畸形/空文本 ⇒ None
+        assert_eq!(parse_net_snmp(""), None);
+        assert_eq!(parse_net_snmp("garbage"), None);
+    }
+
+    #[test]
+    fn system_net_total_sums_independent_netns_only() {
+        // 宿主 netns (10, 1)；独立 netns 容器 (50, 0) 与 (5, 5)；共享 netns 容器 (99, 99) 去重
+        let total = system_net_total(
+            (10, 1),
+            &[(false, (50, 0)), (false, (5, 5)), (true, (99, 99))],
+        );
+        assert_eq!(total, (65, 6), "共享 netns 不重复计（宿主已含）");
+        // 空容器集合 ⇒ 就是宿主
+        assert_eq!(system_net_total((3, 4), &[]), (3, 4));
+    }
 
     #[test]
     fn docker_cgroupfs_path() {

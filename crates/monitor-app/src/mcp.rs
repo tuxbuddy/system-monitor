@@ -90,6 +90,9 @@ pub struct Server {
     containers_prev_throttled: HashMap<String, u64>,
 }
 
+/// 容器级网络窗口（#81）：cgroup_id → (重传数, 丢包数)。
+type NetWindowMap = HashMap<String, (u64, u64)>;
+
 impl Server {
     /// 容器级 IO 时延窗口：跑一次 blockio.latency 探针，按 cgroup_id 归因。
     ///
@@ -121,6 +124,40 @@ impl Server {
                 serde_json::json!({"state": "unsupported", "reason": e.reason()}),
             ),
         }
+    }
+
+    /// 容器级网络归因窗口（#81）：per-netns snmp 差值（T0 → sleep → T1）。
+    ///
+    /// 用 netstat/snmp 而非 BPF per-cgroup：重传在 **softirq 上下文**触发，
+    /// `current` 是被中断的 idle 线程（实测 comm=swapper/0、cgroup=root），
+    /// cgroup_id 不可归因；snmp 按 netns 维护，天然就是容器维度。
+    /// 读不到的容器缺席（归因层记 insufficient，不伪造 0）。
+    fn container_net_windows(
+        &self,
+        secs: u32,
+    ) -> (NetWindowMap, Option<(u64, u64)>, serde_json::Value) {
+        let secs = secs.max(1);
+        let (map, host, host_reason) = monitor_linux::container::net_retrans_window(secs);
+        let note = match (host, map.is_empty()) {
+            (Some((r, d)), false) => serde_json::json!({
+                "state": "ok",
+                "window_secs": secs,
+                "system_retrans": r,
+                "system_ip_discards": d,
+                "containers_covered": map.len(),
+            }),
+            (Some((r, d)), true) => serde_json::json!({
+                "state": "unsupported",
+                "reason": "读不到任何容器 netns 的 /proc/<pid>/net/snmp（容器无进程 / 权限不足）",
+                "system_retrans": r,
+                "system_ip_discards": d,
+            }),
+            (None, _) => serde_json::json!({
+                "state": "unsupported",
+                "reason": host_reason.unwrap_or_else(|| "宿主 netns 的 /proc/net/snmp 不可读".to_string()),
+            }),
+        };
+        (map, host, note)
     }
 
     fn new() -> Self {
@@ -637,6 +674,7 @@ impl Server {
                     .map(|v| v.min(u64::from(u32::MAX)) as u32)
                     .unwrap_or(3);
                 let (per_cgroup, host_io_p99, io_note) = self.container_io_window(secs);
+                let (container_net_map, host_net, net_note) = self.container_net_windows(secs);
                 let mut seq = 1u64;
                 let mut evs = Vec::new();
                 let mut items = Vec::new();
@@ -655,6 +693,8 @@ impl Server {
                             host_cpu_pct,
                             host_io_p99_ns: host_io_p99,
                             container_io,
+                            container_net: container_net_map.get(&rid).copied(),
+                            host_net,
                         },
                     );
                     evs.push(monitor_linux::container_bottleneck::attribution_evidence(
@@ -665,6 +705,8 @@ impl Server {
                         "container_name": c.identity.container_name,
                         "runtime": c.identity.runtime.as_str(),
                         "cgroup_path": c.cgroup_path,
+                        "net_rx_bytes": c.net_rx_bytes,
+                        "net_tx_bytes": c.net_tx_bytes,
                         "attribution": monitor_linux::container_bottleneck::attribution_json(&att),
                         "cpu_nr_throttled": c.cpu_nr_throttled,
                         "cpu_throttled_usec": c.cpu_throttled_usec,
@@ -681,6 +723,7 @@ impl Server {
                     "containers": items,
                     "evidence": evidence_json(&evs),
                     "io_window": io_note,
+                    "net_window": net_note,
                 }))
             }
             // ---- 诊断会话（#25）----

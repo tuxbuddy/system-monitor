@@ -259,6 +259,13 @@ def main():
                 check("带 IO 时延窗口说明（io_window）",
                       isinstance(bn.get("io_window"), dict),
                       json.dumps(bn.get("io_window"), ensure_ascii=False)[:200])
+                check("带网络计数窗口说明（net_window）",
+                      isinstance(bn.get("net_window"), dict)
+                      and bn.get("net_window", {}).get("state") in ("ok", "unsupported"),
+                      json.dumps(bn.get("net_window"), ensure_ascii=False)[:200])
+                check("归因条目带容器网络累计字节字段（#81）",
+                      all("net_rx_bytes" in it and "net_tx_bytes" in it for it in (items or [])),
+                      json.dumps(items, ensure_ascii=False)[:200])
             else:
                 check("容器不可见时 container_bottleneck 必带 reason",
                       bool(str(bn.get("reason") or "").strip()),
@@ -353,6 +360,9 @@ def main():
             check("非 valid 的容器证据不带读数",
                   all(e.get("value") is None for e in cev2 if e.get("quality") != "valid"), str(cev2)[:200])
             check("容器带 cgroup 路径", all(str(c.get("cgroup_path") or "") for c in cts), str(cts)[:200])
+            # #81：网络累计字节字段必在（读不到是 None + 证据 unsupported，不是缺字段）
+            check("容器带网络累计字节字段（#81，值可为 null）",
+                  all("net_rx_bytes" in c and "net_tx_bytes" in c for c in cts), str(cts)[:200])
             for c in cts:
                 rid = c.get("resource_id")
                 ns_evs = [e for e in cev2

@@ -71,7 +71,7 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
   `scheduler_group_action`
 - 网络与磁盘：`network_connections`、`filesystems`
 - 容器与 Pod：`container_list`（本机 cgroup v2 解析：运行时 / 容器 id / Pod UID / 资源占用 / 命名空间隔离）
-- 容器瓶颈归因：`container_bottleneck`（CPU 配额节流 / 宿主 CPU 饱和 / 内存压力 / 容器级 IO 时延，结论走证据契约）
+- 容器瓶颈归因：`container_bottleneck`（CPU 配额节流 / 宿主 CPU 饱和 / 内存压力 / 容器级 IO 时延 / 网络重传丢包，结论走证据契约）
 - 探针（本机 / 远端）：`probe_status`、`probe_search`、`probe_attach`、`probe_poll`、`probe_detach`（均支持 `host`）；
   `ebpf_runqlat`（本机，L2，需 `ebpf` feature 构建）按需运行真实 BPF 的 sched.runqlat 窗口；
   `ebpf_probe`（本机，L2）按 kind 运行任一已实现探针（CLI 同款：`system-monitor ebpf-probe --kind <k>`）；

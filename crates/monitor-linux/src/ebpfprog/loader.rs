@@ -228,6 +228,8 @@ pub(super) fn collect_count(
     let mut total = 0u64;
     let mut observed = 0u64;
     let mut keys: HashMap<String, u64> = HashMap::new();
+    // per-cgroup 维度（#81）：cgroup_id → 窗口内计数；事件 ≥40B 才读 cg 字段
+    let mut per_cgroup: HashMap<u64, u64> = HashMap::new();
     let mut budget_hit = false;
     let deadline = Instant::now() + Duration::from_secs(secs as u64);
     'window: loop {
@@ -248,6 +250,12 @@ pub(super) fn collect_count(
                 .trim_end_matches('\0')
                 .to_string();
             *keys.entry(count_key(&comm, dev)).or_default() += 1;
+            if bytes.len() >= 40 {
+                let cg = u64::from_le_bytes(bytes[32..40].try_into().unwrap_or([0; 8]));
+                if cg != 0 {
+                    *per_cgroup.entry(cg).or_default() += 1;
+                }
+            }
             total += 1;
             if total >= budget {
                 budget_hit = true;
@@ -310,6 +318,11 @@ pub(super) fn collect_count(
         duration_secs: secs,
         budget_hit,
         top,
+        per_cgroup: {
+            let mut v: Vec<(u64, u64)> = per_cgroup.into_iter().collect();
+            v.sort_unstable();
+            v
+        },
         artifact_ref,
         event,
     })

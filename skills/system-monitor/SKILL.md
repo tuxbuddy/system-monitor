@@ -87,7 +87,7 @@ system-monitor mcp --mcp-policy=trusted    # 全放行（仅限受控环境）
 | 工具 | 作用 | 关键参数 |
 | --- | --- | --- |
 | `container_list` | 本机容器（cgroup v2 解析）：运行时、容器 id/名、K8s Pod UID 与 QoS、CPU/内存/PIDs/IO 占用与配额、命名空间隔离、启动时间 | — |
-| `container_bottleneck` | 容器级瓶颈归因：CPU 配额节流 / 宿主 CPU 饱和 / 内存压力 / 容器级 IO 时延（结论走证据契约） | `secs?` |
+| `container_bottleneck` | 容器级瓶颈归因：CPU 配额节流 / 宿主 CPU 饱和 / 内存压力 / 容器级 IO 时延 / 网络重传丢包（结论走证据契约） | `secs?` |
 
 > 仅本机；远端容器观测待控制面按 `resource_id` 提供。镜像 / 容器名 / K8s 命名空间
 > 需运行时元数据，拿不到时按证据契约标 `unsupported` + 原因。

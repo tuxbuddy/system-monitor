@@ -311,6 +311,7 @@ fn collect_vmstat(
         duration_secs: secs,
         budget_hit: false,
         top: Vec::new(),
+        per_cgroup: Vec::new(),
         artifact_ref,
         event,
     })
@@ -341,6 +342,12 @@ pub struct CountResult {
     pub budget_hit: bool,
     /// top-N 聚合键（comm / comm:dev …）与计数，降序。
     pub top: Vec<(String, u64)>,
+    /// per-cgroup 维度（#81）：(cgroup_id, 窗口内计数)。
+    /// cgroup_id = cgroup 目录 inode；vmstat 降级路径无该维度 ⇒ 空。
+    /// ⚠️ 对 **softirq 上下文**触发的 kind（net.tcp_retrans / net.skb_drop），
+    /// 事件里的 current 是被中断的 idle 线程（实测 comm=swapper/0、cgroup=root），
+    /// 该维度不可用于容器归因——网络归因请走 netns 的 snmp 差值（container::net_retrans_window）。
+    pub per_cgroup: Vec<(u64, u64)>,
     pub artifact_ref: String,
     pub event: Value,
 }
@@ -359,6 +366,12 @@ impl CountResult {
                 "budget_hit": self.budget_hit,
                 "top": self.top.iter().map(|(k, c)| json!({"key": k, "count": c})).collect::<Vec<_>>(),
             },
+            // per-cgroup 维度（#81）：cgroup_id 字符串化避免 JSON 大整数精度问题（与 Runqlat 一致）
+            "per_cgroup": self
+                .per_cgroup
+                .iter()
+                .map(|(cg, c)| json!({"cgroup_id": cg.to_string(), "count": c}))
+                .collect::<Vec<_>>(),
             "artifact_ref": self.artifact_ref,
         })
     }
