@@ -1231,6 +1231,8 @@ mod tests {
         assert_eq!(r.uid, 1000);
     }
 
+    // Linux-only：远端采集脚本读 /etc/os-release 等 Linux 文件。
+    #[cfg(target_os = "linux")]
     #[test]
     fn script_runs_locally() {
         // 最小容器(fedora/debian 镜像)没有 ps;脚本与解析仍需可用

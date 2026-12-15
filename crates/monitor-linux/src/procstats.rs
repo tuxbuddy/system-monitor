@@ -1380,6 +1380,8 @@ tmpfs               1000000        1    999999       1% /run\n\
         assert_eq!(c[1].state, "ESTABLISHED");
     }
 
+    // Linux-only：read_proc_extra 读 /proc/<pid>/io。
+    #[cfg(target_os = "linux")]
     #[test]
     fn read_proc_extra_for_self() {
         let pid = std::process::id() as i32;

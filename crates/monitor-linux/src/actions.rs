@@ -252,6 +252,8 @@ mod tests {
         crate::procstats::parse_proc_stat(&stat).unwrap()
     }
 
+    // Linux-only：用例经 /proc/<pid>/stat 断言进程状态（非 Linux 平台无 /proc）。
+    #[cfg(target_os = "linux")]
     #[test]
     fn stop_resume_terminate_lifecycle() {
         let mut child = spawn_sleeper();
@@ -267,6 +269,8 @@ mod tests {
         assert!(!status.success());
     }
 
+    // Linux-only：snapshot_of 读 /proc/<pid>/stat 断言 nice 值。
+    #[cfg(target_os = "linux")]
     #[test]
     fn renice_own_child() {
         let mut child = spawn_sleeper();

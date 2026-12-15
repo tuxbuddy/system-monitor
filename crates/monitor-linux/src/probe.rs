@@ -656,6 +656,8 @@ mod tests {
         assert!(!elf.stripped);
     }
 
+    // Linux-only：当前测试二进制在 macOS 上是 Mach-O 而非 ELF。
+    #[cfg(target_os = "linux")]
     #[test]
     fn elf_from_running_binary() {
         let exe = std::env::current_exe().expect("current_exe");

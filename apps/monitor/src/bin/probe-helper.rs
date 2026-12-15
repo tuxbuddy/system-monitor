@@ -1096,6 +1096,8 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
+    // Linux-only：/bin/sh 在非 Linux 平台不是 ELF。
+    #[cfg(target_os = "linux")]
     #[test]
     fn elf_reply_lists_symbols() {
         let out = elf_reply("/bin/sh").expect("parse /bin/sh");
