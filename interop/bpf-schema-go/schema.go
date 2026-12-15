@@ -53,6 +53,7 @@ var EventKinds = []EventKind{
 	{Kind: "blockio.io_size", Unit: "bytes", Description: "块 I/O 大小分布"},
 	{Kind: "kernel.hung_task", Unit: "count", Description: "内核 hungtask（任务阻塞超时）事件次数"},
 	{Kind: "kernel.softlockup", Unit: "count", Description: "内核 softlockup（软死锁）事件次数"},
+	{Kind: "profile.oncpu", Unit: "count", Description: "On-CPU 采样样本数（火焰图制品）"},
 }
 
 // Error 携带稳定错误码（跨语言一致性判定用，勿随意改动）。

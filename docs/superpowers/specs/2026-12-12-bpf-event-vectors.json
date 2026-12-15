@@ -126,6 +126,11 @@
       "kind": "kernel.softlockup",
       "unit": "count",
       "description": "内核 softlockup（软死锁）事件次数"
+    },
+    {
+      "kind": "profile.oncpu",
+      "unit": "count",
+      "description": "On-CPU 采样样本数（火焰图制品）"
     }
   ],
   "event_cases": [
@@ -812,6 +817,36 @@
         "kind": "kernel.hung_task",
         "observed_at": "2026-12-15T00:00:07Z",
         "value": 1,
+        "unit": "microseconds"
+      }
+    },
+    {
+      "name": "profile_oncpu_ok",
+      "note": "On-CPU 采样样本数（value=采样数，artifact_ref 指向火焰图制品），manage-agent#84",
+      "expect": "valid",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "profile.oncpu",
+        "observed_at": "2026-12-16T00:00:01Z",
+        "value": 150,
+        "unit": "count",
+        "labels": {
+          "probe": "profile_oncpu",
+          "freq_hz": 99,
+          "symbolization": "kernel=kallsyms, user=per-pid-elf-symtab"
+        },
+        "artifact_ref": "profile-oncpu-1765843200000000000"
+      }
+    },
+    {
+      "name": "profile_oncpu_wrong_unit_rejected",
+      "expect": "invalid",
+      "error_code": "unit_mismatch",
+      "event": {
+        "schema": "bpf-event/v1",
+        "kind": "profile.oncpu",
+        "observed_at": "2026-12-16T00:00:02Z",
+        "value": 150,
         "unit": "microseconds"
       }
     }

@@ -43,7 +43,9 @@ pub struct EventKind {
 /// Q2G/Q2D/D2C 与 IO 大小分布，语义对齐华佗 blk_iotrace；io_size 是首个
 /// unit=bytes 的 kind，schema 的 unit 枚举随之扩展）；
 /// kernel.hung_task / kernel.softlockup 对应 manage-agent#73（内核异常事件
-/// 探针：hung_task 检测器与软死锁 watchdog 事件，逐条 value=1 计数）。
+/// 探针：hung_task 检测器与软死锁 watchdog 事件，逐条 value=1 计数）；
+/// profile.oncpu 对应 manage-agent#84（On-CPU 采样产物契约化：value=采样
+/// 样本数，artifact_ref 指向 folded 火焰图制品）。
 pub const EVENT_KINDS: &[EventKind] = &[
     EventKind { kind: "sched.runqlat", unit: "nanoseconds", description: "运行队列等待延迟" },
     EventKind { kind: "blockio.latency", unit: "microseconds", description: "块 I/O 延迟" },
@@ -70,6 +72,7 @@ pub const EVENT_KINDS: &[EventKind] = &[
     EventKind { kind: "blockio.io_size", unit: "bytes", description: "块 I/O 大小分布" },
     EventKind { kind: "kernel.hung_task", unit: "count", description: "内核 hungtask（任务阻塞超时）事件次数" },
     EventKind { kind: "kernel.softlockup", unit: "count", description: "内核 softlockup（软死锁）事件次数" },
+    EventKind { kind: "profile.oncpu", unit: "count", description: "On-CPU 采样样本数（火焰图制品）" },
 ];
 
 /// 契约校验失败（错误码跨语言稳定，展示文案可本地化）。
