@@ -240,13 +240,16 @@ pub fn set_nice(pid: i32, nice: i32) -> Result<(), ActionError> {
 mod tests {
     use super::*;
     use std::process::{Child, Command};
+    #[cfg(target_os = "linux")]
     use std::thread;
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
 
     fn spawn_sleeper() -> Child {
         Command::new("sleep").arg("30").spawn().expect("spawn sleep")
     }
 
+    #[cfg(target_os = "linux")]
     fn snapshot_of(pid: i32) -> crate::procstats::ProcSnapshot {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
         crate::procstats::parse_proc_stat(&stat).unwrap()
