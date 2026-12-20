@@ -16,7 +16,7 @@ jobs:
   audit:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # 依赖漏洞告警（RUSTSEC）。审计失败阻断 release 构建（build needs audit）。
@@ -33,7 +33,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -75,8 +75,8 @@ jobs:
   interop-go:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.23"
       - name: Go 参考实现一致性测试
@@ -110,13 +110,13 @@ jobs:
       # 顺序关键:最小容器没有 curl,必须先装系统依赖再拉 rust-toolchain
       - name: 安装工具链依赖
         run: ${{ matrix.install }}
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: 测试（纯 TUI，workspace）
         run: cargo test --workspace --no-default-features
       - name: 记录矩阵结果
         run: echo "distro=${{ matrix.name }} kernel=$(uname -r) result=pass" | tee -a distro-matrix.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: matrix-${{ matrix.name }}
           path: distro-matrix.txt
@@ -144,7 +144,7 @@ jobs:
             gui: false
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -187,7 +187,7 @@ jobs:
             tar -C dist -czf "$NAME.tar.gz" system-monitor
           fi
           sha256sum "$NAME.tar.gz" > "$NAME.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: |
@@ -199,12 +199,12 @@ jobs:
   bench:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: 运行基准
         run: cargo bench --no-default-features -p system-monitor --bench parse || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bench-report
           path: target/criterion/**/estimates.json
@@ -215,7 +215,7 @@ jobs:
   contract-e2e:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 构建（纯 TUI release + ebpf feature，与本机验证同为 rust:1.97-bookworm 容器）
         # 带 ebpf feature 构建：契约脚本第 10 段要走真实能力位门禁（#53），
         # 容器内无 tracefs ⇒ 必须报 unsupported + 原因。
@@ -239,7 +239,7 @@ jobs:
   mtls-e2e:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 双容器 mTLS 演示
         run: scripts/verify-mtls-containers.sh
 
@@ -248,7 +248,7 @@ jobs:
   ebpf-kernel:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 构建（feature ebpf）
         run: |
           docker run --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \
@@ -266,11 +266,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           generate_release_notes: true
