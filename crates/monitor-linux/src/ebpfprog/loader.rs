@@ -404,7 +404,7 @@ fn apply_offsets(
         .map_err(|e| RunqlatError::Internal(format!("offsets map: {e:?}")))?;
     for (key, name) in OFFSET_KEYS {
         let off = merged.get(name).copied().unwrap_or(0) as u32;
-        arr.set(key, off, 0)
+        arr.set(key, &off, 0)
             .map_err(|e| RunqlatError::Internal(format!("offsets[{key}] 写入失败：{e:?}")))?;
     }
     Ok(())
@@ -450,7 +450,7 @@ fn open_offcpu(
     let mut arr: aya::maps::Array<_, u64> = m
         .try_into()
         .map_err(|e| format!("config map：{e:?}"))?;
-    arr.set(0, threshold, 0)
+    arr.set(0, &threshold, 0)
         .map_err(|e| format!("config[0] 写入失败：{e:?}"))?;
 
     for (i, a) in spec.attaches.iter().enumerate() {
