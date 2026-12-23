@@ -15,5 +15,5 @@ monitor-core = { path = "../monitor-core" }
 libc = { workspace = true }
 nix = { workspace = true }
 serde_json = { workspace = true }
-# MSRV 1.87（0.15+ 要求 rustc 1.98，尚未发布）；MIT OR Apache-2.0
-aya = { version = "=0.14.0", optional = true }
+# MSRV 1.98（aya 0.16.0）；MIT OR Apache-2.0。构建镜像已升级到 rust:1.100.1-trixie。
+aya = { version = "=0.16.0", optional = true }
