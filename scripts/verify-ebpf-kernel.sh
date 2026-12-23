@@ -3,7 +3,7 @@
 #
 # 用法：
 #   scripts/verify-ebpf-kernel.sh
-#   docker run --privileged -v "$PWD":/src -w /src rust:1.97-bookworm bash scripts/verify-ebpf-kernel.sh
+#   docker run --privileged -v "$PWD":/src -w /src rust:1.100.1-trixie bash scripts/verify-ebpf-kernel.sh
 #
 # 口径：
 #   - blockio.error：窗口计数为 0 正常（无坏盘）；注入坏盘场景见设计档 §8 手工清单

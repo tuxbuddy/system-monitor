@@ -2,11 +2,11 @@
 # 在本机容器里跑完整验证：构建 + 单测 + clippy + （可选）依赖治理。
 #
 # 用法：
-#   scripts/verify-container.sh                  # 默认 rust:1.97-bookworm
+#   scripts/verify-container.sh                  # 默认 rust:1.100.1-trixie
 #   SM_WITH_DENY=1 scripts/verify-container.sh   # 额外装 cargo-deny / cargo-audit
 set -euo pipefail
 
-IMG="${1:-${SM_RUST_IMAGE:-rust:1.97-bookworm}}"
+IMG="${1:-${SM_RUST_IMAGE:-rust:1.100.1-trixie}}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VOL="${SM_TARGET_VOL:-system-monitor-target}"
 

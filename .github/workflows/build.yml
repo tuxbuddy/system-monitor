@@ -216,22 +216,22 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: 构建（纯 TUI release + ebpf feature，与本机验证同为 rust:1.97-bookworm 容器）
+      - name: 构建（纯 TUI release + ebpf feature，与本机验证同为 rust:1.100.1-trixie 容器）
         # 带 ebpf feature 构建：契约脚本第 10 段要走真实能力位门禁（#53），
         # 容器内无 tracefs ⇒ 必须报 unsupported + 原因。
         run: |
-          docker run --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \
+          docker run --rm -v "$PWD:/src" -w /src rust:1.100.1-trixie \
             bash -c 'apt-get update -qq && apt-get install -y -qq clang &&
                      cargo build --release --workspace --no-default-features --features ebpf'
       - name: 契约端到端（命名空间视图）
         run: |
-          docker run --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \
+          docker run --rm -v "$PWD:/src" -w /src rust:1.100.1-trixie \
             python3 scripts/verify-evidence-contract.py target/release/system-monitor
       - name: 契约端到端（宿主 cgroup 视图，要求看到真实容器）
         run: |
           docker run -d --name sm-e2e-anchor alpine:3 sleep infinity
           docker run --rm --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
-            -v "$PWD:/src" -w /src -e SM_EXPECT_CONTAINERS=1 rust:1.97-bookworm \
+            -v "$PWD:/src" -w /src -e SM_EXPECT_CONTAINERS=1 rust:1.100.1-trixie \
             python3 scripts/verify-evidence-contract.py target/release/system-monitor
           docker rm -f sm-e2e-anchor
 
@@ -251,12 +251,12 @@ jobs:
       - uses: actions/checkout@v7
       - name: 构建（feature ebpf）
         run: |
-          docker run --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \
+          docker run --rm -v "$PWD:/src" -w /src rust:1.100.1-trixie \
             bash -c 'apt-get update -qq && apt-get install -y -qq clang &&
                      cargo build --release --workspace --no-default-features --features ebpf'
       - name: 真实内核校验
         run: |
-          docker run --privileged --rm -v "$PWD:/src" -w /src rust:1.97-bookworm \
+          docker run --privileged --rm -v "$PWD:/src" -w /src rust:1.100.1-trixie \
             bash scripts/verify-ebpf-kernel.sh
 
   release:
