@@ -1,11 +1,11 @@
 # 容器内 mTLS 端到端演示用镜像（#38）：agent 与控制端两个容器跑同一镜像。
-FROM rust:1.97-bookworm AS build
+FROM rust:1.100.1-trixie AS build
 WORKDIR /src
 ENV CARGO_TERM_COLOR=always
 COPY . .
 RUN cargo build --release -p monitor-agent --bin monitor-agent --example gen-pki
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/*
