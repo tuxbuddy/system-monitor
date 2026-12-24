@@ -1,0 +1,6 @@
+# 工具链钉版（#89）：CI（dtolnay/rust-toolchain）、容器镜像（docker/*.Dockerfile 的
+# rust:1.100.1-trixie）与本地开发统一到同一 rustc/clippy 版本，消除双轨漂移。
+# 升级时需同步三处：本文件、.github/workflows/build.yml、docker/Dockerfile*。
+[toolchain]
+channel = "1.100.1"
+components = ["clippy"]
