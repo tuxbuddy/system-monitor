@@ -549,6 +549,17 @@ impl DiagnosticSession {
     }
 }
 
+/// 只读加载单个会话存档（`diag-report` 子命令用）：不写盘、不触发采集、
+/// 不恢复执行。id 必须是本程序生成的形态（防路径穿越）。
+pub fn load_session_file(dir: &std::path::Path, id: &str) -> Option<DiagnosticSession> {
+    if !is_valid_session_id(id) {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.join(format!("{id}.json"))).ok()?;
+    let v = serde_json::from_str::<Value>(&text).ok()?;
+    DiagnosticSession::from_json(&v)
+}
+
 fn parse_hash(s: &str) -> Option<u64> {
     u64::from_str_radix(s, 16).ok()
 }

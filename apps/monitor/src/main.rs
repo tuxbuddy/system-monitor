@@ -23,6 +23,10 @@ fn main() {
         mcp_approve(&args[1..]);
         return;
     }
+    if args.first().is_some_and(|a| a == "diag-report") {
+        diag_report(&args[1..]);
+        return;
+    }
     if args.first().is_some_and(|a| a == "ebpf-runqlat") {
         ebpf_runqlat(&args[1..]);
         return;
@@ -56,6 +60,9 @@ fn print_help() {
          mcp, --mcp         以 MCP 服务运行（stdio，JSON-RPC；默认只读策略,\n\
                             可用 --mcp-policy=confirm|trusted 提升，L3 需审批凭证）\n\
          mcp-approve        签发 MCP L3 动作的一次性审批凭证（带外审批）\n\
+         diag-report        从已持久化的诊断会话离线生成脱敏 Markdown 复盘报告\n\
+                            （只读：[--session <id> | --list] [--out <file>]\n\
+                            [--dir <diag目录>]）\n\
          ebpf-runqlat       按需运行 sched.runqlat eBPF 探针 [--secs N]（需 --features ebpf\n\
                             构建；输出单行 JSON：state=ok|unsupported|error）\n\
          ebpf-probe         按 kind 运行 BPF 探针 --kind <k> [--secs N]（kind 取自共享\n\
@@ -243,6 +250,117 @@ fn print_approve_usage() {
     eprintln!(
         "用法：system-monitor mcp-approve --tool <工具名> --args '<参数JSON>' --ttl <秒>\n\
          示例：system-monitor mcp-approve --tool process_signal --args '{{\"pid\":123,\"signal\":\"KILL\"}}' --ttl 60"
+    );
+}
+
+/// 从已持久化的诊断会话离线生成脱敏 Markdown 复盘报告（#85）。
+///
+/// 纯只读：读取会话 JSON、渲染到 stdout 或 `--out` 文件（0600 原子写）；
+/// 不写会话存储、不触发采集、不恢复执行、不联网。
+/// 用法：system-monitor diag-report (--session <id> | --list) [--out <file>] [--dir <diag目录>]
+fn diag_report(argv: &[String]) {
+    let mut session = String::new();
+    let mut out = String::new();
+    let mut dir = String::new();
+    let mut list = false;
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--session" if i + 1 < argv.len() => {
+                i += 1;
+                session = argv[i].clone();
+            }
+            "--out" if i + 1 < argv.len() => {
+                i += 1;
+                out = argv[i].clone();
+            }
+            "--dir" if i + 1 < argv.len() => {
+                i += 1;
+                dir = argv[i].clone();
+            }
+            "--list" => list = true,
+            "-h" | "--help" => {
+                println!(
+                    "用法：system-monitor diag-report (--session <id> | --list) [--out <file>] [--dir <目录>]\n\
+                     从本地诊断会话存档（默认 ~/.local/share/system-monitor/diag/，可用 --dir 覆盖）\n\
+                     生成脱敏 Markdown 复盘报告；省略 --out 时写到 stdout。\n\
+                     只读：不修改会话、不发起采集、不联网。"
+                );
+                return;
+            }
+            other => {
+                eprintln!("未知参数：{other}");
+                print_diag_report_usage();
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let dir_path = if dir.is_empty() {
+        match mcppolicy::data_dir() {
+            Some(d) => d.join("diag"),
+            None => {
+                eprintln!("无法确定数据目录（HOME 未设置）；请用 --dir 指定会话存档目录");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        std::path::PathBuf::from(dir)
+    };
+    if list {
+        let store = monitor_app::diagnose::SessionStore::load_from(dir_path);
+        let sums = store.summaries(usize::MAX);
+        if sums.is_empty() {
+            println!("（该目录没有会话存档）");
+            return;
+        }
+        println!("会话 id\t阶段\t证据\t方案\t创建（UTC）");
+        for s in sums {
+            let created = s["created_at"].as_u64().unwrap_or(0);
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                s["session"].as_str().unwrap_or("?"),
+                s["phase"].as_str().unwrap_or("?"),
+                s["evidences"].as_u64().unwrap_or(0),
+                s["plans"].as_u64().unwrap_or(0),
+                monitor_core::evidence::rfc3339_utc(created),
+            );
+        }
+        return;
+    }
+    if session.is_empty() {
+        print_diag_report_usage();
+        std::process::exit(2);
+    }
+    let Some(sess) = monitor_app::diagnose::load_session_file(&dir_path, &session) else {
+        eprintln!("会话 {session} 不存在或无法读取（目录 {}）", dir_path.display());
+        std::process::exit(1);
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let md = monitor_app::diag_report::render_report(&sess, now);
+    if out.is_empty() {
+        print!("{md}");
+    } else {
+        let path = std::path::PathBuf::from(&out);
+        // 报告源自含敏感信息的会话存档：与会话文件同级的 0600 私密权限原子写
+        match monitor_core::fsutil::atomic_write(&path, md.as_bytes(), monitor_core::fsutil::MODE_PRIVATE) {
+            Ok(()) => println!("报告已写入 {}（权限 0600；会话存档未被修改）", path.display()),
+            Err(e) => {
+                eprintln!("写入失败：{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn print_diag_report_usage() {
+    eprintln!(
+        "用法：system-monitor diag-report (--session <id> | --list) [--out <file>] [--dir <目录>]\n\
+         示例：system-monitor diag-report --list\n\
+         \x20      system-monitor diag-report --session diag-1730000000-123-1 --out report.md"
     );
 }
 

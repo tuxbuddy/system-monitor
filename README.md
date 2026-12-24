@@ -111,6 +111,39 @@ system-monitor mcp          # stdio，换行分隔 JSON-RPC 2.0
   `capability.ebpf.*` 证据，不支持的项带原因
 - Qoder skill 见 `skills/system-monitor/SKILL.md`；运行 `scripts/install-skill.sh` 同步到 `~/.qoder-cn/skills/` 后可直接触发
 
+## 离线诊断报告（diag-report，#85）
+
+从**已有诊断会话存档**（`~/.local/share/system-monitor/diag/*.json`，即 MCP
+`diag_*` 工具的持久化记录）离线生成可复盘的脱敏 Markdown 报告。值班交接、
+事后复盘不需要启动 MCP/Manage，也不请求模型。
+
+```bash
+cargo build --release                      # 或 --no-default-features（纯 TUI 一样可用）
+./target/release/system-monitor diag-report --list
+./target/release/system-monitor diag-report --session diag-1766123400-4242-1 --out report.md
+# 省略 --out 打到 stdout；--dir 可指向其他会话存档目录
+```
+
+- **只读**：读取报告不恢复执行、不发起采集、不改动会话存储、不联网、不提权；
+  报告文件用 0600 权限原子写（与会话存档同级敏感级别）。
+- **白名单输出**：报告模型只构造白名单字段——原始命令与执行参数
+  （`plans.command`）、环境变量、审批令牌、制品正文与 `artifact_ref`
+  整体不进报告；自由文本（事实/假设/原因/方案描述/回滚/验证说明/执行回显）
+  经 `monitor_app::diag_report::sanitize_text` 脱敏（凭据/令牌/环境变量值/
+  用户目录路径/`user@host` 命中即隐去）。
+- **资源代号**：`resource_id`（可能内嵌 `user@host`）在报告内一律替换为稳定
+  代号 `r-01`、`r-02`…；同名进程分属不同资源时靠代号区分，代号表不回显原始 id。
+- **不伪造数据**：缺测写作「—」并保留 `quality` 与 `reason`（PSI 不可用、
+  采样过期、会话中断/阶段未完成都带原因原样标示）；假设恒标注
+  「未经证实」，不因置信度升级为结论；结论回指证据编号（`ev_001`）与时间窗。
+- **默认关**：本能力没有后台/自动触发——只有显式执行 `diag-report` 子命令
+  才生成报告（与 `mcp-approve` 同款 CLI 模式），不引入任何默认开启的行为，
+  也不需要新依赖或新 cargo feature（默认与 `--no-default-features` 构建都覆盖）。
+
+合成敏感数据生成的示例报告见 `docs/diag-report-example.md`；它与实现由
+快照测试（`example_report_matches_docs`）锁定，重新生成：
+`SM_REGEN_EXAMPLE=1 cargo test -p monitor-app example_report_matches_docs`。
+
 ## 指标导出（/metrics）
 
 桌面版运行时会起一个只绑 `127.0.0.1` 的指标端口（默认 9876；`SM_METRICS_PORT` 改端口，
