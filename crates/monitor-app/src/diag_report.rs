@@ -688,6 +688,12 @@ fn mask_secret_values(text: &str) -> String {
             if !lower[i..i + kl].iter().copied().eq(key.chars()) {
                 continue;
             }
+            // 键后紧跟字母数字/下划线 = 更长的别的词（signum、tokens），不是本键
+            if i + kl < chars.len()
+                && (chars[i + kl].is_ascii_alphanumeric() || chars[i + kl] == '_')
+            {
+                continue;
+            }
             let mut q = i + kl;
             while q < chars.len() && (chars[q] == ' ' || chars[q] == '\t') {
                 q += 1;
@@ -1307,6 +1313,15 @@ mod tests {
             ),
             "下载 https://[已隐去标识]/x?sv=2025-01-01&sig=[已隐去]"
         );
+        // 键只是别的词的前缀时不算命中（sig → signum / sigma，token → tokens）
+        for kept in [
+            "signum=2 与 sigma=0.95",
+            "tokens=5",
+            "信号 signal 15 已送达",
+        ] {
+            assert_eq!(sanitize_text(kept, &seeds), kept, "误伤 {kept:?}");
+        }
+        assert_eq!(sanitize_text("sig=abc123def", &seeds), "sig=[已隐去]");
     }
 
     #[test]
