@@ -62,7 +62,7 @@ fn print_help() {
          mcp-approve        签发 MCP L3 动作的一次性审批凭证（带外审批）\n\
          diag-report        从已持久化的诊断会话离线生成脱敏 Markdown 复盘报告\n\
                             （只读：[--session <id> | --list] [--out <file>]\n\
-                            [--dir <diag目录>]）\n\
+                            [--dir <diag目录>] [--include-exec-output]）\n\
          ebpf-runqlat       按需运行 sched.runqlat eBPF 探针 [--secs N]（需 --features ebpf\n\
                             构建；输出单行 JSON：state=ok|unsupported|error）\n\
          ebpf-probe         按 kind 运行 BPF 探针 --kind <k> [--secs N]（kind 取自共享\n\
@@ -257,12 +257,15 @@ fn print_approve_usage() {
 ///
 /// 纯只读：读取会话 JSON、渲染到 stdout 或 `--out` 文件（0600 原子写）；
 /// 不写会话存储、不触发采集、不恢复执行、不联网。
-/// 用法：system-monitor diag-report (--session <id> | --list) [--out <file>] [--dir <diag目录>]
+/// 执行回显缺省不导出（被批准命令在主机上的真实输出，内容不可控）；
+/// `--include-exec-output` 导出脱敏后的回显。
+/// 用法：system-monitor diag-report (--session <id> | --list) [--out <file>] [--dir <diag目录>] [--include-exec-output]
 fn diag_report(argv: &[String]) {
     let mut session = String::new();
     let mut out = String::new();
     let mut dir = String::new();
     let mut list = false;
+    let mut include_exec_output = false;
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
@@ -279,12 +282,14 @@ fn diag_report(argv: &[String]) {
                 dir = argv[i].clone();
             }
             "--list" => list = true,
+            "--include-exec-output" => include_exec_output = true,
             "-h" | "--help" => {
                 println!(
-                    "用法：system-monitor diag-report (--session <id> | --list) [--out <file>] [--dir <目录>]\n\
+                    "用法：system-monitor diag-report (--session <id> | --list) [--out <file>] [--dir <目录>] [--include-exec-output]\n\
                      从本地诊断会话存档（默认 ~/.local/share/system-monitor/diag/，可用 --dir 覆盖）\n\
                      生成脱敏 Markdown 复盘报告；省略 --out 时写到 stdout。\n\
-                     只读：不修改会话、不发起采集、不联网。"
+                     只读：不修改会话、不发起采集、不联网。\n\
+                     执行回显缺省不导出；--include-exec-output 导出脱敏后的回显（仍可能含主机相关内容，外发前请复核）。"
                 );
                 return;
             }
@@ -340,7 +345,13 @@ fn diag_report(argv: &[String]) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let md = monitor_app::diag_report::render_report(&sess, now);
+    let md = monitor_app::diag_report::render_report_with(
+        &sess,
+        now,
+        &monitor_app::diag_report::ReportOptions {
+            include_exec_output,
+        },
+    );
     if out.is_empty() {
         print!("{md}");
     } else {
@@ -358,7 +369,7 @@ fn diag_report(argv: &[String]) {
 
 fn print_diag_report_usage() {
     eprintln!(
-        "用法：system-monitor diag-report (--session <id> | --list) [--out <file>] [--dir <目录>]\n\
+        "用法：system-monitor diag-report (--session <id> | --list) [--out <file>] [--dir <目录>] [--include-exec-output]\n\
          示例：system-monitor diag-report --list\n\
          \x20      system-monitor diag-report --session diag-1730000000-123-1 --out report.md"
     );

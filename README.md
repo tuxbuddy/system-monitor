@@ -122,15 +122,23 @@ cargo build --release                      # 或 --no-default-features（纯 TUI
 ./target/release/system-monitor diag-report --list
 ./target/release/system-monitor diag-report --session diag-1766123400-4242-1 --out report.md
 # 省略 --out 打到 stdout；--dir 可指向其他会话存档目录
+./target/release/system-monitor diag-report --session diag-1766123400-4242-1 --include-exec-output --out report-with-echo.md
+# ↑ 执行回显缺省不导出；显式加上才导出（脱敏后的）回显
 ```
 
 - **只读**：读取报告不恢复执行、不发起采集、不改动会话存储、不联网、不提权；
   报告文件用 0600 权限原子写（与会话存档同级敏感级别）。
 - **白名单输出**：报告模型只构造白名单字段——原始命令与执行参数
   （`plans.command`）、环境变量、审批令牌、制品正文与 `artifact_ref`
-  整体不进报告；自由文本（事实/假设/原因/方案描述/回滚/验证说明/执行回显）
-  经 `monitor_app::diag_report::sanitize_text` 脱敏（凭据/令牌/环境变量值/
-  用户目录路径/`user@host` 命中即隐去）。
+  整体不进报告；自由文本（事实/假设/原因/方案描述/回滚/验证说明）经
+  `monitor_app::diag_report::sanitize_text` 脱敏：凭据键值、`Bearer`、私钥（PEM）
+  块、无键名语境的已知令牌（`ghp_…`/`github_pat_…`/`glpat-…`/`xox?—…`/`sk-live-…`/
+  `AKIA…`/`AIza…`/JWT/Slack webhook）、环境变量值、`user@host`、用户目录路径、
+  IP/MAC 地址、域名形式的主机名命中即隐去。
+- **执行回显缺省不导出**：`execution.message` 是被批准命令在主机上的真实输出
+  （进程列表、连接端点、日志片段），内容不可控；脱敏按形态识别、无法穷举，
+  所以缺省只保留成败与时间，`--include-exec-output` 才导出脱敏后的回显
+  （外发前仍请人工复核）。
 - **资源代号**：`resource_id`（可能内嵌 `user@host`）在报告内一律替换为稳定
   代号 `r-01`、`r-02`…；同名进程分属不同资源时靠代号区分，代号表不回显原始 id。
 - **不伪造数据**：缺测写作「—」并保留 `quality` 与 `reason`（PSI 不可用、
