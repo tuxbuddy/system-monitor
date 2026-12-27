@@ -71,6 +71,6 @@ if ! systemctl is-active --quiet system-monitor-probe.service; then
 fi
 
 echo "==> 已安装并启动 system-monitor-probe.service"
-echo "    socket: /run/system-monitor-probe/probe.sock（组 $TARGET_GROUP，模式 0660）"
+echo "    socket: /run/system-monitor-probe/probe.sock（组 ${TARGET_GROUP}，模式 0660）"
 echo "    回到系统监视器 → 探针 → 选择符号 → 挂载计数"
 echo "    停止/禁用：sudo systemctl disable --now system-monitor-probe.service"
